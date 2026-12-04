@@ -22,7 +22,9 @@ inline bool writeFloatWav(const juce::File& file,const juce::AudioBuffer<float>&
 }
 
 inline juce::String captureDataset(juce::AudioPluginInstance& source,juce::AudioPluginFormatManager& formats,
-                                   const juce::File& parent,int sr) {
+                                   const juce::File& parent,int sr,int selected=-1,float position=0,
+                                   const juce::String& folderName="Silver-audio-dataset",bool* success=nullptr) {
+    if(success) *success=false;
     constexpr int block=512;
     const int inputs=source.getTotalNumInputChannels(), outputs=source.getTotalNumOutputChannels();
     if(inputs<1 || inputs>2 || outputs<1 || outputs>2) return "Dataset supports mono/stereo effects only.";
@@ -42,8 +44,14 @@ inline juce::String captureDataset(juce::AudioPluginInstance& source,juce::Audio
         auto* hosted=dynamic_cast<juce::HostedAudioProcessorParameter*>(p);
         controls.push_back({hosted?hosted->getParameterID():juce::String(),v,i});
     }
+    if(selected>=0) {
+        if(selected>=params.size() || !std::isfinite(position) || position<0 || position>1 || params[selected]->isDiscrete() || params[selected]->isBoolean()) return "Select a continuous control.";
+        auto it=std::find_if(controls.begin(),controls.end(),[&](const Control& c){return c.index==selected;});
+        if(it==controls.end()) return "Selected control is not eligible.";
+        it->value=position;
+    }
     const int paramCount=params.size();
-    const auto folder=parent.getNonexistentChildFile("Silver-audio-dataset","",true);
+    const auto folder=parent.getNonexistentChildFile(folderName,"",true);
     if(folder.createDirectory().failed()) return "Cannot create dataset folder.";
     const int frames=4*sr;
     juce::Array<juce::var> clips, settings;
@@ -88,6 +96,13 @@ inline juce::String captureDataset(juce::AudioPluginInstance& source,juce::Audio
         if(!target->setBusesLayout(layout)) return fail("Cannot replicate bus layout.");
         target->setStateInformation(state.getData(),static_cast<int>(state.getSize()));
         target->setNonRealtime(true); target->prepareToPlay(sr,block); target->reset();
+        if(selected>=0) {
+            if(target->getParameters().size()!=paramCount) {target->releaseResources(); return fail("Parameter count changed.");}
+            const auto* hosted=dynamic_cast<juce::HostedAudioProcessorParameter*>(target->getParameters()[selected]);
+            const auto it=std::find_if(controls.begin(),controls.end(),[&](const Control& c){return c.index==selected;});
+            if(!hosted || hosted->getParameterID()!=it->id) {target->releaseResources(); return fail("Control identity changed.");}
+            target->getParameters()[selected]->setValueNotifyingHost(position);
+        }
         const int latency=target->getLatencySamples();
         bool valid=latency>=0 && latency<=5*sr && verify(*target);
         if(!valid) {target->releaseResources(); return fail("Invalid latency or parameter readback.");}
@@ -149,6 +164,44 @@ inline juce::String captureDataset(juce::AudioPluginInstance& source,juce::Audio
         if(!manifest("in_progress",{})) return "WAV saved, manifest update failed: "+folder.getFullPathName();
     }
     if(!manifest("complete",{})) return "WAV saved, final manifest update failed.";
+    if(success) *success=true;
     return "Dataset complete: 6 paired float WAV clips (4 train, 2 validation).\n"+folder.getFullPathName();
+}
+inline juce::String captureConditionedDataset(juce::AudioPluginInstance& source,juce::AudioPluginFormatManager& formats,
+                                          const juce::File& parent,int sr,int selected) {
+    if(selected<0 || selected>=source.getParameters().size()) return "Select a continuous parameter first.";
+    auto* p=source.getParameters()[selected];
+    auto* hosted=dynamic_cast<juce::HostedAudioProcessorParameter*>(p);
+    if(!hosted || !p->isAutomatable() || p->isMetaParameter() || p->isDiscrete() || p->isBoolean())
+        return "Conditioned dataset requires a continuous automatable VST3 parameter.";
+    const auto id=hosted->getParameterID();
+    juce::PluginDescription desc; source.fillInPluginDescription(desc);
+    const auto folder=parent.getNonexistentChildFile("Silver-conditioned-dataset","",true);
+    if(folder.createDirectory().failed()) return "Cannot create conditioned dataset folder.";
+    juce::Array<juce::var> snapshots;
+    const auto manifest=[&](const juce::String& status) {
+        auto* root=new juce::DynamicObject();
+        root->setProperty("schema_version",1); root->setProperty("status",status);
+        root->setProperty("plugin_identifier",desc.createIdentifierString());
+        root->setProperty("plugin_version",desc.version); root->setProperty("sample_rate",sr);
+        root->setProperty("parameter_index",selected); root->setProperty("parameter_id",id);
+        root->setProperty("snapshots",juce::var(snapshots));
+        return folder.getChildFile("conditioned.json").replaceWithText(juce::JSON::toString(juce::var(root)));
+    };
+    if(!manifest("in_progress")) return "Cannot write conditioned manifest.";
+    for(int k=0;k<5;++k) {
+        const float position=float(k)/4.0f;
+        const auto name="position-"+juce::String(k);
+        bool success=false;
+        const auto report=captureDataset(source,formats,folder,sr,selected,position,name,&success);
+        if(!success) {manifest("incomplete"); return "Conditioned capture stopped:\n"+report;}
+        auto* row=new juce::DynamicObject();
+        row->setProperty("position",double(position)); row->setProperty("folder",name);
+        row->setProperty("split",k%2==0?"train":"interpolation");
+        snapshots.add(juce::var(row));
+        if(!manifest("in_progress")) return "Cannot update conditioned manifest.";
+    }
+    if(!manifest("complete")) return "Cannot finalize conditioned manifest.";
+    return "Conditioned dataset complete: 5 positions, 30 paired clips.\n"+folder.getFullPathName();
 }
 } // namespace silver
