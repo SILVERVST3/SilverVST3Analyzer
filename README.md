@@ -72,3 +72,17 @@ cmake --build SilverGeneratedPlugin/build --config Release --target SilverGenera
 Use a new destination directory and a distinct four-character plugin code for each product. The generated folder includes a GitHub Actions workflow; publish the folder contents (including its hidden .github directory) to a separate repository to build there. The VST3 uses native C++ inference, generic normalized controls (0–2), a basic editor and saved control state. The editor reports whether inference is active. At sample rates other than the trained rate, the plugin passes dry audio and clears unmatched output channels; it is not a resampler. The trained channel layout is required.
 
 The **Generated VST3 smoke build** workflow compiles a synthetic dual-control fixture and uploads a VST3 bundle if successful. This fixture is not a recreation of a reference plugin. Actual DAW loading, audio parity, host automation, CPU performance, tail and latency characterization remain to be validated.
+
+## Native generated VST3 validation
+
+The Generated VST3 smoke build now generates independent NumPy waveform fixtures and compiles a console VST3 host (SilverVst3Check). The host loads the generated bundle through JUCE's VST3 format, checks bus layout, saves/restores normalized parameters and renders audio with multiple block sizes and a final partial block. Six cases cover 48 kHz inference, including different control positions, and dry bypass at 44.1/96 kHz. The comparison fails on nonfinite samples, changed latency, failed state restoration or max absolute error above 2e-5. The CI publishes validation-report.txt and publishes the synthetic VST3 bundle only after a successful check.
+
+To generate a local fixture and checker project:
+
+```powershell
+python Python/generator_smoke.py --output generated-smoke --fixture fixture.txt
+cmake -S generated-smoke -B generated-smoke/build -A x64
+cmake --build generated-smoke/build --config Release --target SilverGenerated_VST3 SilverVst3Check
+```
+
+Run SilverVst3Check with the VST3 bundle path and fixture.txt. These tests establish parity with a synthetic Python model, not sonic accuracy against a real reference effect. DAW compatibility, dynamic automation, measured latency/tails, real-time performance and reference fidelity still require independent validation.
