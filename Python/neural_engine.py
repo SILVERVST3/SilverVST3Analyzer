@@ -31,6 +31,33 @@ def fir_train(clips,taps=64,ridge=1e-6,max_rows=65536):
     bias=ym-xm@weights
     return {"kind":"fir","taps":taps,"weights":weights.tolist(),"bias":bias.tolist()}
 
+def delayed_fir_train(clips,taps=256,latency=8,ridge=1e-6,max_rows=65536):
+    """Fit y[t] using x[t+latency-lag]. At runtime the FIR is causal;
+    its output at t+latency represents y[t]. Bounded batch normal equations."""
+    if not 1<=taps<=256 or type(latency) is not int or not 0<=latency<=16 or latency>=taps or ridge<=0 or not clips or max_rows<len(clips):
+        raise ValueError("Invalid adaptive FIR settings")
+    ni=clips[0][0].shape[1]; no=clips[0][1].shape[1]
+    dim=ni*taps
+    gram=np.zeros((dim,dim)); cross=np.zeros((dim,no))
+    sx=np.zeros(dim); sy=np.zeros(no); count=0
+    for x,y,warm in clips:
+        if x.shape!=(len(y),ni) or y.shape[1]!=no or not 0<=warm<len(x)-latency:
+            raise ValueError("Invalid adaptive FIR clip")
+        idx=np.linspace(warm,len(x)-1-latency,min(max_rows//len(clips),len(x)-latency-warm),dtype=int)
+        f=features(x,taps)
+        for start in range(0,len(idx),2048):
+            rows=idx[start:start+2048]
+            a=f[rows+latency].reshape(len(rows),dim)
+            b=y[rows].astype(np.float64)
+            gram+=a.T@a; cross+=a.T@b
+            sx+=a.sum(0); sy+=b.sum(0); count+=len(rows)
+    xm=sx/count; ym=sy/count
+    w=np.linalg.solve(gram/count-np.outer(xm,xm)+ridge*np.eye(dim),
+                      cross/count-np.outer(xm,ym))
+    bias=ym-xm@w
+    if not np.isfinite(w).all() or not np.isfinite(bias).all(): raise ValueError("Invalid FIR fit")
+    return {"kind":"delayed_fir","taps":taps,"latency_samples":latency,"weights":w.tolist(),"bias":bias.tolist()}
+
 def mlp_train(clips,hidden=32,steps=800,batch=512,seed=42,lr=.003):
     if not clips or hidden<1 or steps<1 or batch<1 or lr<=0: raise ValueError("Invalid MLP settings")
     x=np.concatenate([a[w:] for a,b,w in clips]).astype(np.float64)
@@ -83,7 +110,7 @@ class TemporalPredictor:
 def predict(model,x):
     x=np.asarray(x,dtype=np.float64)
     out=[]
-    if model["kind"]=="fir":
+    if model["kind"] in ("fir","delayed_fir"):
         taps=model["taps"]; f=features(x,taps)
         weights=np.asarray(model["weights"]); bias=np.asarray(model["bias"])
         for i in range(0,len(x),4096):
@@ -102,11 +129,21 @@ def predict(model,x):
     if not np.isfinite(y).all(): raise ValueError("Nonfinite prediction")
     return y
 
+def predict_aligned(model,x):
+    """Remove only the model's explicitly declared latency for offline scoring.
+    Flush with zero input as in the reference capture. Runtime predict is causal."""
+    delay=model.get("latency_samples",0)
+    if type(delay) is not int or not 0<=delay<=16 or (delay and model["kind"]!="delayed_fir"):
+        raise ValueError("Invalid model latency")
+    if delay:
+        return predict(model,np.pad(x,((0,delay),(0,0))))[delay:delay+len(x)]
+    return predict(model,x)
+
 def evaluate(model,clips):
     total_error=total_ref=0.; count=0; details=[]
     for i,x,y,warm in clips:
         target=y[warm:].astype(np.float64)
-        pred=predict(model,x)[warm:]
+        pred=predict_aligned(model,x)[warm:]
         if pred.shape!=target.shape: raise ValueError("Prediction shape mismatch")
         err=float(np.sum((pred-target)**2)); ref=float(np.sum(target**2))
         total_error+=err; total_ref+=ref; count+=target.size
@@ -115,7 +152,7 @@ def evaluate(model,clips):
     if not count: raise ValueError("No evaluation frames")
     return {"rmse":float(np.sqrt(total_error/count)),"esr":total_error/total_ref if total_ref>1e-20 else None,"clips":details}
 
-def train_dataset(folder,taps=64,hidden=32,steps=800,include_temporal=True):
+def train_dataset(folder,taps=64,hidden=32,steps=800,include_temporal=True,adaptive=True):
     folder=Path(folder)
     validation=validate(folder)
     manifest=json.loads((folder/"manifest.json").read_text(encoding="utf-8"))
@@ -129,13 +166,25 @@ def train_dataset(folder,taps=64,hidden=32,steps=800,include_temporal=True):
     if include_temporal:
         models.append(temporal_train(train,manifest["sample_rate"],hidden=hidden,steps=steps))
     for model in models: model["validation"]=evaluate(model,held)
+    trials=[]
+    if adaptive:
+        # Bounded search; retain baseline on ties. No independent test claim.
+        best_adaptive=None
+        for nt,d in ((128,0),(256,0),(256,4),(256,8),(256,16)):
+            candidate=delayed_fir_train(train,nt,d)
+            candidate["validation"]=evaluate(candidate,held)
+            trials.append({"taps":nt,"latency_samples":d,**candidate["validation"]})
+            if best_adaptive is None or candidate["validation"]["rmse"]<best_adaptive["validation"]["rmse"]:
+                best_adaptive=candidate
+        models.append(best_adaptive)
     # Validation ranks the candidates; it is not an independent final test.
     best=min(models,key=lambda m:m["validation"]["rmse"])["kind"]
     return {"schema_version":1,"plugin_identifier":manifest["plugin_identifier"],
             "plugin_version":manifest.get("plugin_version"),"sample_rate":manifest["sample_rate"],
             "input_channels":manifest["input_channels"],"output_channels":manifest["output_channels"],
             "alignment":manifest["alignment"],"parameter_mode":"fixed_snapshot","parameters":manifest["parameters"],
-            "training_config":{"fir_taps":taps,"mlp_hidden":hidden,"mlp_steps":steps,"temporal_enabled":include_temporal,"seed":42},
+            "training_config":{"fir_taps":taps,"mlp_hidden":hidden,"mlp_steps":steps,"temporal_enabled":include_temporal,"seed":42,"adaptive_fir":adaptive},
+            "adaptive_fir_trials":trials,
             "dataset":validation,"models":models,"best_on_validation":best,
             "warning":"Prototype fixed-setting models; no independent test set, dynamic controls or verified physical alignment. Temporal MLP uses fixed causal lag and RMS features; it is not a general recurrent network."}
 
@@ -147,8 +196,9 @@ def main():
     p.add_argument("--hidden",type=int,default=32)
     p.add_argument("--steps",type=int,default=800)
     p.add_argument("--no-temporal",action="store_true")
+    p.add_argument("--no-adaptive",action="store_true")
     a=p.parse_args()
-    report=train_dataset(a.folder,a.taps,a.hidden,a.steps,not a.no_temporal)
+    report=train_dataset(a.folder,a.taps,a.hidden,a.steps,not a.no_temporal,not a.no_adaptive)
     a.output.write_text(json.dumps(report,indent=2,allow_nan=False),encoding="utf-8")
 
 if __name__=="__main__": main()
