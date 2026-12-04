@@ -19,10 +19,82 @@ class Host final : public juce::Component {
     juce::TextButton imd{"IMD Sweep"};
     juce::TextButton spectral{"Frequency Sweep"};
     juce::TextButton dynamic{"Dynamic Step"};
+    juce::TextButton history{"Dynamic Probe"};
     juce::ComboBox signal, rate;
     juce::Slider level;
     juce::Label levelLabel{"levelLabel","Peak dBFS"};
     std::unique_ptr<juce::FileChooser> saveChooser;
+    void captureHistory(const juce::File& file) {
+        if (!plugin) return;
+        const int sr=rate.getSelectedId()==2 ? 44100 : rate.getSelectedId()==3 ? 96000 : 48000;
+        constexpr int block=512;
+        const int inputs=plugin->getTotalNumInputChannels(), outputs=plugin->getTotalNumOutputChannels();
+        if(inputs<1 || inputs>2 || outputs<1 || outputs>2) {info.setText("Dynamic probe supports mono/stereo effects only."); return;}
+        const int bin=sr/100, bins=600, length=6*sr;
+        const double low=std::pow(10.0,-36.0/20.0), high=std::pow(10.0,-6.0/20.0);
+        // Equal-RMS comparison: half-duty burst vs continuous sine, both at -18 dBFS RMS.
+        const double continuous=std::sqrt(2.0)*std::pow(10.0,-18.0/20.0);
+        const double burst=continuous*std::sqrt(2.0);
+        const char* names[]={"quiet_history","loud_history","continuous","burst"};
+        juce::MemoryBlock state; plugin->getStateInformation(state);
+        juce::AudioBuffer<float> audio(juce::jmax(inputs,outputs),block);
+        juce::MidiBuffer midi;
+        std::ostringstream csv; csv.imbue(std::locale::classic()); csv << std::setprecision(10);
+        csv << "sample_rate,scenario,time_seconds,output_channel,reported_latency_samples,input_rms,output_rms,input_peak,output_peak\n";
+        bool valid=true;
+        int commonLatency=-1;
+        for(int trial=0;trial<4 && valid;++trial) {
+            plugin->releaseResources();
+            if(state.getSize()>0) plugin->setStateInformation(state.getData(),static_cast<int>(state.getSize()));
+            plugin->setNonRealtime(true); plugin->prepareToPlay(sr,block); plugin->reset();
+            const int latency=plugin->getLatencySamples();
+            if(commonLatency<0) commonLatency=latency;
+            if(latency<0 || latency>5*sr || latency!=commonLatency ||
+               plugin->getTotalNumInputChannels()!=inputs || plugin->getTotalNumOutputChannels()!=outputs) {valid=false; break;}
+            std::vector<double> dryPower(bins), dryPeak(bins), wetPower[2], wetPeak[2];
+            for(int c=0;c<outputs;++c) {wetPower[c].resize(bins); wetPeak[c].resize(bins);}
+            const int count=((length+latency+block-1)/block)*block;
+            for(int start=0;start<count && valid;start+=block) {
+                audio.clear(); midi.clear();
+                for(int i=0;i<block;++i) {
+                    const int n=start+i;
+                    double amp=low;
+                    if(trial==1 && n>=sr && n<3*sr) amp=high;
+                    if(trial>=2 && n>=sr && n<5*sr)
+                        amp=trial==2 ? continuous : ((n/bin)%2==0 ? burst : 0.0);
+                    const float x=static_cast<float>(amp*std::sin(juce::MathConstants<double>::twoPi*1000.0*n/sr));
+                    if(n<length) {
+                        dryPower[n/bin]+=double(x)*x;
+                        dryPeak[n/bin]=std::max(dryPeak[n/bin],std::abs(double(x)));
+                    }
+                    for(int c=0;c<inputs;++c) audio.setSample(c,i,x);
+                }
+                plugin->processBlock(audio,midi);
+                if(plugin->getLatencySamples()!=latency) {valid=false; break;}
+                for(int i=0;i<block;++i) {
+                    const int n=start+i-latency;
+                    for(int c=0;c<outputs;++c) {
+                        const double y=audio.getSample(c,i);
+                        if(!std::isfinite(y)) {valid=false; continue;}
+                        if(n>=0 && n<length) {
+                            wetPower[c][n/bin]+=y*y;
+                            wetPeak[c][n/bin]=std::max(wetPeak[c][n/bin],std::abs(y));
+                        }
+                    }
+                }
+            }
+            if(!valid) break;
+            for(int b=0;b<bins;++b)
+                for(int c=0;c<outputs;++c)
+                    csv << sr << ',' << names[trial] << ',' << (b+.5)/100.0 << ',' << c << ',' << latency << ',' << std::sqrt(dryPower[b]/bin) << ',' << std::sqrt(wetPower[c][b]/bin) << ',' << dryPeak[b] << ',' << wetPeak[c][b] << '\n';
+        }
+        plugin->releaseResources();
+        if(state.getSize()>0) plugin->setStateInformation(state.getData(),static_cast<int>(state.getSize()));
+        plugin->prepareToPlay(sr,block); plugin->reset();
+        if(!valid) {info.setText("Dynamic probe aborted: invalid samples, latency or layout."); return;}
+        if(!file.replaceWithText(juce::String(csv.str()))) {info.setText("Cannot write dynamic probe CSV"); return;}
+        info.setText("Dynamic probe saved: "+file.getFullPathName()+"\nFour 6-second scenarios, 10 ms windows.\nQuiet/loud history and equal-RMS continuous/burst comparison.\nAnalyze with Python/dynamic_probe.py.");
+    }
     void captureDynamics(const juce::File& file) {
         if (!plugin) return;
         const int sr=rate.getSelectedId()==2 ? 44100 : rate.getSelectedId()==3 ? 96000 : 48000;
@@ -391,7 +463,7 @@ class Host final : public juce::Component {
 public:
     Host() {
         formats.addDefaultFormats();
-        addAndMakeVisible(run); addAndMakeVisible(sweep); addAndMakeVisible(imd); addAndMakeVisible(spectral); addAndMakeVisible(dynamic); addAndMakeVisible(signal); addAndMakeVisible(rate);
+        addAndMakeVisible(run); addAndMakeVisible(sweep); addAndMakeVisible(imd); addAndMakeVisible(spectral); addAndMakeVisible(dynamic); addAndMakeVisible(history); addAndMakeVisible(signal); addAndMakeVisible(rate);
         addAndMakeVisible(level); addAndMakeVisible(levelLabel);
         level.setRange(-60.0,0.0,0.1); level.setValue(-12.0); level.setSliderStyle(juce::Slider::LinearHorizontal); level.setTextBoxStyle(juce::Slider::TextBoxRight,false,65,24);
         signal.addItem("Sine 1 kHz",1); signal.addItem("Impulse",2); signal.addItem("Log sweep",3); signal.addItem("White noise",4); signal.setSelectedId(1);
@@ -426,6 +498,12 @@ public:
             saveChooser->launchAsync(juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles | juce::FileBrowserComponent::warnAboutOverwriting,
                 [safe=juce::Component::SafePointer<Host>(this)](const juce::FileChooser& c) { if(safe!=nullptr && c.getResult()!=juce::File{}) safe->captureDynamics(c.getResult().withFileExtension("csv")); });
         };
+        history.onClick=[this] {
+            if (!plugin) { info.setText("Load a VST3 first"); return; }
+            saveChooser=std::make_unique<juce::FileChooser>("Save dynamic probe",juce::File::getSpecialLocation(juce::File::userDocumentsDirectory).getChildFile("dynamic-probe.csv"),"*.csv");
+            saveChooser->launchAsync(juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles | juce::FileBrowserComponent::warnAboutOverwriting,
+                [safe=juce::Component::SafePointer<Host>(this)](const juce::FileChooser& c) { if(safe!=nullptr && c.getResult()!=juce::File{}) safe->captureHistory(c.getResult().withFileExtension("csv")); });
+        };
         addAndMakeVisible(open); addAndMakeVisible(info);
         info.setMultiLine(true); info.setReadOnly(true);
         open.onClick = [this] {
@@ -459,7 +537,7 @@ public:
         open.setBounds(r.removeFromTop(36)); r.removeFromTop(8);
         auto toolbar=r.removeFromTop(32);
         signal.setBounds(toolbar.removeFromLeft(160)); rate.setBounds(toolbar.removeFromLeft(120)); run.setBounds(toolbar.removeFromLeft(160)); levelLabel.setBounds(toolbar.removeFromLeft(85)); level.setBounds(toolbar.removeFromLeft(220)); sweep.setBounds(toolbar.removeFromLeft(140)); r.removeFromTop(4);
-        auto second=r.removeFromTop(32); imd.setBounds(second.removeFromLeft(140)); spectral.setBounds(second.removeFromLeft(160)); dynamic.setBounds(second.removeFromLeft(160)); r.removeFromTop(8);
+        auto second=r.removeFromTop(32); imd.setBounds(second.removeFromLeft(140)); spectral.setBounds(second.removeFromLeft(160)); dynamic.setBounds(second.removeFromLeft(160)); history.setBounds(second.removeFromLeft(160)); r.removeFromTop(8);
         info.setBounds(r.removeFromLeft(r.getWidth()/3)); r.removeFromLeft(8);
         if (editor) editor->setTopLeftPosition(r.getX(), r.getY());
     }
