@@ -11,20 +11,36 @@ jobs:
       - run: pip install -r Python/requirements.txt
       - run: python Python/generator_smoke.py --output generated-smoke --fixture fixture.txt
       - run: cmake -S generated-smoke -B generated-smoke/build -A x64
-      - run: cmake --build generated-smoke/build --config Release --target SilverGenerated_VST3 SilverVst3Check --parallel 2
+      - run: cmake --build generated-smoke/build --config Release --target SilverGenerated_VST3 SilverVst3Check SilverDatasetWorker --parallel 2
       - name: Load and validate generated plugin
         shell: pwsh
         run: |
           $plugin = Get-ChildItem "generated-smoke/build/SilverGenerated_artefacts/Release/VST3" -Filter "*.vst3" | Select-Object -First 1
           if (-not $plugin) { throw "VST3 bundle missing" }
           $checker = "generated-smoke/build/SilverVst3Check_artefacts/Release/SilverVst3Check.exe"
-          & $checker $plugin.FullName fixture.txt 2>&1 | Tee-Object -FilePath validation-report.txt
+          & $checker $plugin.FullName fixture.txt beta-capture 2>&1 | Tee-Object -FilePath validation-report.txt
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Capture dataset through isolated worker
+        shell: pwsh
+        run: |
+          & "generated-smoke/build/SilverDatasetWorker_artefacts/Release/SilverDatasetWorker.exe" beta-capture
+          if ($LASTEXITCODE -ne 0) {
+            if (Test-Path beta-capture/result.json) { Get-Content beta-capture/result.json }
+            exit $LASTEXITCODE
+          }
+          Remove-Item beta-capture/state.bin
+      - name: Run complete modeling pipeline
+        run: python Python/pipeline.py --dataset beta-capture/Silver-audio-dataset --output beta-model --name "Silver Beta Fixture" --code Sbt1
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: Generated-VST3-validation
-          path: validation-report.txt
+          path: |
+            validation-report.txt
+            beta-capture/result.json
+            beta-model/status.json
+            beta-model/fidelity.json
+            beta-model/pipeline.log
           if-no-files-found: warn
       - uses: actions/upload-artifact@v4
         with:
