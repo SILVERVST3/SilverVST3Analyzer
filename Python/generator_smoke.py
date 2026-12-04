@@ -1,19 +1,50 @@
 """Generate synthetic fixture projects; these are not models of a commercial effect."""
 import argparse
+import numpy as np
+import shutil
+from conditioned import ConditionedPredictor
 from pathlib import Path
 from generate_vst3 import create_project
 
 def main():
     p=argparse.ArgumentParser()
     p.add_argument("--output",type=Path,required=True)
+    p.add_argument("--fixture",type=Path)
     a=p.parse_args()
     model={"kind":"conditioned_temporal_mlp","sample_rate":48000,"input_channels":2,
            "lags":[0,1],"times_ms":[10.0],"control_count":2,"conditioning":"2*position-1",
            "network":{"kind":"mlp","activation":"tanh","input_scale":1.0,"output_scale":1.0,
-                      "w1":[[1.,0.],[0.,1.]]+[[0.,0.]]*4+[[.2,.2],[-.1,-.1]],
+                      "w1":[[1.,0.],[0.,1.],[.15,.03],[-.02,.12],[.1,0.],[0.,.08],[.2,.2],[-.1,-.1]],
                       "b1":[0.,0.],"w2":[[1.,0.],[0.,1.]],"b2":[0.,0.]}}
     r={"schema_version":1,"alignment":"reported_latency_removed","sample_rate":48000,
        "input_channels":2,"output_channels":2,"parameter_mode":"dual_control","model":model}
     create_project(r,a.output,"Silver Synthetic Test","Smt1")
+    if a.fixture:
+        source=Path(__file__).resolve().parents[1]/"Source"/"GeneratedVst3Check.cpp"
+        shutil.copyfile(source,a.output/"Source"/source.name)
+        with (a.output/"CMakeLists.txt").open("a",encoding="utf-8") as f:
+            f.write("""
+juce_add_console_app(SilverVst3Check PRODUCT_NAME "SilverVst3Check")
+target_sources(SilverVst3Check PRIVATE Source/GeneratedVst3Check.cpp)
+target_compile_definitions(SilverVst3Check PRIVATE JUCE_PLUGINHOST_VST3=1 JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0)
+target_link_libraries(SilverVst3Check PRIVATE juce::juce_audio_utils juce::juce_recommended_config_flags)
+""")
+        write_fixture(model,a.fixture)
+
+def write_fixture(model,path):
+    cases=[(48000,64,(.5,.5)),(48000,137,(.25,.75)),(48000,512,(1.,0.)),
+           (48000,1024,(0.,1.)),(44100,128,(.25,.75)),(96000,256,(.5,.5))]
+    n=8193
+    rng=np.random.default_rng(1901)
+    x=rng.uniform(-.65,.65,(n,2)).astype(np.float32)
+    x[2048:4096]*=.05
+    x[4096:6144]=0
+    with Path(path).open("w",encoding="utf-8") as f:
+        f.write(str(len(cases))+"\n")
+        for sr,block,p in cases:
+            y=ConditionedPredictor(model).process(x,p) if sr==48000 else x
+            f.write(" ".join(map(str,(sr,block,n,2,2,2,*p)))+"\n")
+            np.savetxt(f,np.column_stack((x,y)),fmt="%.10g")
+
 
 if __name__=="__main__": main()
