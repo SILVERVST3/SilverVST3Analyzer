@@ -14,10 +14,83 @@ class Host final : public juce::Component {
     juce::TextEditor info;
     juce::TextButton run{"Capture CSV"};
     juce::TextButton sweep{"Level Sweep"};
+    juce::TextButton imd{"IMD Sweep"};
     juce::ComboBox signal, rate;
     juce::Slider level;
     juce::Label levelLabel{"levelLabel","Peak dBFS"};
     std::unique_ptr<juce::FileChooser> saveChooser;
+    void captureIMD(const juce::File& file) {
+        if (!plugin) return;
+        const double sr = rate.getSelectedId()==2 ? 44100.0 : rate.getSelectedId()==3 ? 96000.0 : 48000.0;
+        constexpr int block=512;
+        const int inputs=plugin->getTotalNumInputChannels(), outputs=plugin->getTotalNumOutputChannels();
+        if(inputs<1 || inputs>2 || outputs<1 || outputs>2) {
+            info.setText("IMD supports mono/stereo effects only."); return;
+        }
+        juce::MemoryBlock state;
+        plugin->getStateInformation(state);
+        const auto db=[](double a){ return 20.0*std::log10(juce::jmax(1e-15,a)); };
+        // CCIF-style equal-amplitude 19/20 kHz two-tone test.
+        // 18/21 kHz are third-order products; 1 kHz is the difference product.
+        constexpr double hz[]={19000,20000,1000,18000,21000};
+        constexpr int nTones=5;
+        const int count=static_cast<int>(std::ceil(sr*2.0/block))*block;
+        const int window=static_cast<int>(sr/2.0), begin=count-window;
+        juce::AudioBuffer<float> audio(juce::jmax(inputs,outputs),block);
+        juce::MidiBuffer midi;
+        std::ostringstream csv;
+        csv.imbue(std::locale::classic()); csv << std::setprecision(10);
+        csv << "sample_rate,combined_peak_bound_dbfs,output_channel,latency_samples,f19_dbfs_peak,f20_dbfs_peak,difference_1k_dbc,imd_18k_dbc,imd_21k_dbc,selected_imd_percent\n";
+        bool valid=true;
+        for(int dB=-60;dB<=0 && valid;dB+=3) {
+            plugin->releaseResources();
+            if(state.getSize()>0) plugin->setStateInformation(state.getData(),static_cast<int>(state.getSize()));
+            plugin->setNonRealtime(true); plugin->prepareToPlay(sr,block); plugin->reset();
+            if(plugin->getTotalNumInputChannels()!=inputs || plugin->getTotalNumOutputChannels()!=outputs) { valid=false; break; }
+            const double amp=0.5*std::pow(10.0,dB/20.0);
+            double ss[2][nTones]{}, cc[2][nTones]{};
+            for(int start=0;start<count && valid;start+=block) {
+                audio.clear(); midi.clear();
+                for(int i=0;i<block;++i) {
+                    const double t=(start+i)/sr;
+                    const float x=static_cast<float>(amp*(std::sin(juce::MathConstants<double>::twoPi*hz[0]*t)+std::sin(juce::MathConstants<double>::twoPi*hz[1]*t)));
+                    for(int c=0;c<inputs;++c) audio.setSample(c,i,x);
+                }
+                plugin->processBlock(audio,midi);
+                for(int i=0;i<block;++i) {
+                    const int n=start+i;
+                    for(int c=0;c<outputs;++c) if(!std::isfinite(audio.getSample(c,i))) valid=false;
+                    if(n<begin || !valid) continue;
+                    for(int h=0;h<nTones;++h) {
+                        const double a=juce::MathConstants<double>::twoPi*hz[h]*n/sr;
+                        const double sn=std::sin(a), cs=std::cos(a);
+                        for(int c=0;c<outputs;++c) {
+                            const double y=audio.getSample(c,i);
+                            ss[c][h]+=y*sn; cc[c][h]+=y*cs;
+                        }
+                    }
+                }
+            }
+            if(!valid) break;
+            for(int c=0;c<outputs;++c) {
+                double a[nTones]{};
+                for(int h=0;h<nTones;++h) a[h]=2.0*std::hypot(ss[c][h],cc[c][h])/window;
+                const double ref=std::hypot(a[0],a[1]);
+                csv << sr << ',' << dB << ',' << c << ',' << plugin->getLatencySamples() << ',' << db(a[0]) << ',' << db(a[1]);
+                if(ref>1e-12 && a[0]>1e-12 && a[1]>1e-12) {
+                    for(int h=2;h<nTones;++h) csv << ',' << db(a[h]/ref);
+                    csv << ',' << 100*std::hypot(a[2],std::hypot(a[3],a[4]))/ref;
+                } else csv << ",,,,";
+                csv << '\n';
+            }
+        }
+        plugin->releaseResources();
+        if(state.getSize()>0) plugin->setStateInformation(state.getData(),static_cast<int>(state.getSize()));
+        plugin->prepareToPlay(sr,block); plugin->reset();
+        if(!valid) { info.setText("IMD aborted: invalid samples or changed channel layout."); return; }
+        if(!file.replaceWithText(juce::String(csv.str()))) { info.setText("Cannot write IMD CSV"); return; }
+        info.setText("IMD sweep saved: "+file.getFullPathName()+"\n21 levels, 19/20 kHz, equal-amplitude tones.\nProducts: 1, 18, 21 kHz. Reference: combined carrier RSS.");
+    }
     void captureLevels(const juce::File& file) {
         if (!plugin) return;
         const double sr = rate.getSelectedId()==2 ? 44100.0 : rate.getSelectedId()==3 ? 96000.0 : 48000.0;
@@ -173,7 +246,7 @@ class Host final : public juce::Component {
 public:
     Host() {
         formats.addDefaultFormats();
-        addAndMakeVisible(run); addAndMakeVisible(sweep); addAndMakeVisible(signal); addAndMakeVisible(rate);
+        addAndMakeVisible(run); addAndMakeVisible(sweep); addAndMakeVisible(imd); addAndMakeVisible(signal); addAndMakeVisible(rate);
         addAndMakeVisible(level); addAndMakeVisible(levelLabel);
         level.setRange(-60.0,0.0,0.1); level.setValue(-12.0); level.setSliderStyle(juce::Slider::LinearHorizontal); level.setTextBoxStyle(juce::Slider::TextBoxRight,false,65,24);
         signal.addItem("Sine 1 kHz",1); signal.addItem("Impulse",2); signal.addItem("Log sweep",3); signal.addItem("White noise",4); signal.setSelectedId(1);
@@ -189,6 +262,12 @@ public:
             saveChooser=std::make_unique<juce::FileChooser>("Save level sweep",juce::File::getSpecialLocation(juce::File::userDocumentsDirectory).getChildFile("level-sweep.csv"),"*.csv");
             saveChooser->launchAsync(juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles | juce::FileBrowserComponent::warnAboutOverwriting,
                 [safe=juce::Component::SafePointer<Host>(this)](const juce::FileChooser& c) { if(safe!=nullptr && c.getResult()!=juce::File{}) safe->captureLevels(c.getResult().withFileExtension("csv")); });
+        };
+        imd.onClick=[this] {
+            if (!plugin) { info.setText("Load a VST3 first"); return; }
+            saveChooser=std::make_unique<juce::FileChooser>("Save IMD sweep",juce::File::getSpecialLocation(juce::File::userDocumentsDirectory).getChildFile("imd-sweep.csv"),"*.csv");
+            saveChooser->launchAsync(juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles | juce::FileBrowserComponent::warnAboutOverwriting,
+                [safe=juce::Component::SafePointer<Host>(this)](const juce::FileChooser& c) { if(safe!=nullptr && c.getResult()!=juce::File{}) safe->captureIMD(c.getResult().withFileExtension("csv")); });
         };
         addAndMakeVisible(open); addAndMakeVisible(info);
         info.setMultiLine(true); info.setReadOnly(true);
@@ -222,7 +301,8 @@ public:
         auto r = getLocalBounds().reduced(12);
         open.setBounds(r.removeFromTop(36)); r.removeFromTop(8);
         auto toolbar=r.removeFromTop(32);
-        signal.setBounds(toolbar.removeFromLeft(160)); rate.setBounds(toolbar.removeFromLeft(120)); run.setBounds(toolbar.removeFromLeft(160)); levelLabel.setBounds(toolbar.removeFromLeft(85)); level.setBounds(toolbar.removeFromLeft(220)); sweep.setBounds(toolbar.removeFromLeft(140)); r.removeFromTop(8);
+        signal.setBounds(toolbar.removeFromLeft(160)); rate.setBounds(toolbar.removeFromLeft(120)); run.setBounds(toolbar.removeFromLeft(160)); levelLabel.setBounds(toolbar.removeFromLeft(85)); level.setBounds(toolbar.removeFromLeft(220)); sweep.setBounds(toolbar.removeFromLeft(140)); r.removeFromTop(4);
+        imd.setBounds(r.removeFromTop(32).removeFromLeft(140)); r.removeFromTop(8);
         info.setBounds(r.removeFromLeft(r.getWidth()/3)); r.removeFromLeft(8);
         if (editor) editor->setTopLeftPosition(r.getX(), r.getY());
     }
