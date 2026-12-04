@@ -134,7 +134,7 @@ class Editor final : public juce::AudioProcessorEditor,private juce::Timer {
 public:
     explicit Editor(Processor& p):AudioProcessorEditor(p),owner(p) {
         title.setText("@NAME@",juce::dontSendNotification);
-        title.setFont(juce::FontOptions(20.0f));
+        title.setFont(juce::Font(juce::FontOptions(20.0f)));
         addAndMakeVisible(title); addAndMakeVisible(status);
         for(int c=0;c<Model::controls;++c) {
             labels[c].setText("Control "+juce::String(c+1),juce::dontSendNotification);
