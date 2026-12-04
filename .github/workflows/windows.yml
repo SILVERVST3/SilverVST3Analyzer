@@ -7,17 +7,24 @@ jobs:
       - uses: actions/checkout@v4
       - run: cmake -S . -B build -A x64
       - run: cmake --build build --config Release --parallel 2
-      - name: Package modeling scripts beside Analyzer
+      - name: Assemble portable Beta 1 package
         shell: pwsh
         run: |
-          $dest = "build/SilverAnalyzer_artefacts/Release/Python"
-          New-Item -ItemType Directory -Force -Path $dest | Out-Null
-          Get-ChildItem Python -Filter "*.py" | Where-Object { $_.Name -notlike "test_*" } | Copy-Item -Destination $dest
-          Copy-Item Python/requirements.txt -Destination $dest
+          $dest = "dist/SilverAnalyzer-Beta1"
+          New-Item -ItemType Directory -Force -Path "$dest/Python" | Out-Null
+          $src = "build/SilverAnalyzer_artefacts/Release"
+          $analyzer = Get-ChildItem $src -Filter "*.exe" | Where-Object { $_.Name -ne "SilverDatasetWorker.exe" } | Select-Object -First 1
+          if (-not $analyzer) { throw "Analyzer missing" }
+          Copy-Item $analyzer.FullName -Destination $dest
+          Copy-Item "$src/SilverDatasetWorker.exe" -Destination $dest
+          Get-ChildItem Python -Filter "*.py" | Where-Object { $_.Name -notlike "test_*" -and $_.Name -ne "generator_smoke.py" } | Copy-Item -Destination "$dest/Python"
+          Copy-Item Python/requirements.txt -Destination "$dest/Python"
+          Copy-Item Packaging/Setup-Python.cmd,Packaging/BETA-README.md -Destination $dest
+          foreach ($file in @("SilverDatasetWorker.exe","Python/pipeline.py","Python/generate_vst3.py","Setup-Python.cmd","BETA-README.md")) {
+            if (-not (Test-Path "$dest/$file")) { throw "Package file missing: $file" }
+          }
       - uses: actions/upload-artifact@v4
         with:
-          name: SilverAnalyzer-Windows-x64
-          path: |
-            build/SilverAnalyzer_artefacts/Release/*.exe
-            build/SilverAnalyzer_artefacts/Release/Python/
+          name: SilverAnalyzer-Beta1-Windows-x64
+          path: dist/SilverAnalyzer-Beta1/
           if-no-files-found: error
