@@ -39,3 +39,13 @@ python Python/conditioned.py "C:\path\Silver-conditioned-dataset" --output condi
 ```
 
 Training uses clips 0–3 at positions 0, 50 and 100%; clips 4–5 at all five positions are scored, with 25 and 75% reserved for interpolation. The other four clips at interpolation positions are not used. The model appends a single centered normalized control value (2*position-1) to temporal features. Training subsamples up to 8192 scored-region frames per clip. Inference state must persist across blocks. Only fixed positions have been characterized; changes during playback are not validated. Hidden plugin state, real audio fidelity and sample rate generalization remain unverified.
+
+## Dual conditioned model
+
+Select two distinct continuous controls in the two parameter selectors and click **Dual Dataset**. The capture uses a 3x3 grid at 0, 50 and 100% for training and four interior combinations (25/75% on both axes) for interpolation scoring. Each of 13 snapshots contains six matched audio pairs. Other eligible controls must retain the original snapshot settings. Linked controls that fail readback checks are rejected.
+
+```powershell
+python Python/dual_conditioned.py "C:\path\Silver-dual-dataset" --output dual-model.json
+```
+
+36 clips contribute to training, 26 held-out clips contribute to validation (8 at unseen positions), and 16 clips are unused. The MLP receives the two centered normalized values in the order of the exported controls list. It uses up to 4096 sampled frames per training clip, 64 hidden units and 2000 Adam updates by default. This is a bounded fixed grid, not adaptive sampling or continuous automation training.
