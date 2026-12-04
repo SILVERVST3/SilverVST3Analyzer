@@ -20,9 +20,10 @@ def report(kind,ni=2,no=2,nc=0):
     r={"schema_version":1,"alignment":"reported_latency_removed","sample_rate":48000,
        "input_channels":ni,"output_channels":no,
        "parameter_mode":("fixed_snapshot","single_control","dual_control")[nc]}
-    if kind=="fir":
+    if kind in ("fir","delayed_fir"):
         rng=np.random.default_rng(5)
         m={"kind":kind,"taps":5,"weights":rng.normal(0,.2,(ni*5,no)).tolist(),"bias":[.01]*no}
+        if kind=="delayed_fir": m["latency_samples"]=4
     elif kind=="mlp":
         m=network(ni,no)
     else:
@@ -81,6 +82,7 @@ class TestExport(unittest.TestCase):
         np.testing.assert_allclose(actual[:len(x)],expected,atol=2e-7,rtol=2e-6)
         np.testing.assert_array_equal(actual[:len(x)],actual[len(x):])
     def test_fir(self): self.compare("fir")
+    def test_delayed_fir(self): self.compare("delayed_fir")
     def test_mlp(self): self.compare("mlp",1,2)
     def test_temporal(self): self.compare("temporal_mlp",2,1)
     def test_one_control(self): self.compare("conditioned_temporal_mlp",1,1,1)
