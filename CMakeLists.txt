@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(SilverVST3Analyzer VERSION 0.1.0 LANGUAGES C CXX)
+project(SilverVST3Analyzer VERSION 0.2.0 LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 include(FetchContent)
@@ -9,3 +9,10 @@ juce_add_gui_app(SilverAnalyzer PRODUCT_NAME "Silver VST3 Analyzer")
 target_sources(SilverAnalyzer PRIVATE Source/Main.cpp)
 target_compile_definitions(SilverAnalyzer PRIVATE JUCE_PLUGINHOST_VST3=1 JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0)
 target_link_libraries(SilverAnalyzer PRIVATE juce::juce_audio_utils juce::juce_audio_processors juce::juce_recommended_config_flags)
+
+juce_add_console_app(SilverDatasetWorker PRODUCT_NAME "SilverDatasetWorker")
+target_sources(SilverDatasetWorker PRIVATE Source/DatasetWorker.cpp)
+target_compile_definitions(SilverDatasetWorker PRIVATE JUCE_PLUGINHOST_VST3=1 JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0)
+target_link_libraries(SilverDatasetWorker PRIVATE juce::juce_audio_utils juce::juce_audio_processors juce::juce_recommended_config_flags)
+add_custom_command(TARGET SilverAnalyzer POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_SOURCE_DIR}/Python" "$<TARGET_FILE_DIR:SilverAnalyzer>/Python")
