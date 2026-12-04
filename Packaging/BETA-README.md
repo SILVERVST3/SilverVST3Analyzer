@@ -1,4 +1,4 @@
-# Silver VST3 Analyzer — Beta 1 (0.2.0-beta.1)
+# Silver VST3 Analyzer — Beta 2 (0.2.0-beta.2)
 
 Versão experimental Windows x64, para testes com efeitos VST3 que você tem autorização para analisar. Não é recomendada para sessões críticas. Não altera arquivos do plugin de referência, nem requer contornar sua licença.
 
@@ -27,3 +27,7 @@ Versão experimental Windows x64, para testes com efeitos VST3 que você tem aut
 - Projeto gerado usa Python apenas para treinamento/exportação. Em sample rate diferente do treinado o VST3 passa o áudio seco. Controles genéricos.
 - Cancelamento pode deixar arquivos incompletos. O estado temporário do plugin é apagado após o worker encerrar normalmente ou por cancelamento; após falha abrupta do Analyzer, apague state.bin manualmente. Não publique a pasta de captura.
 - Validação sintética e compilação não demonstram fidelidade com plugins reais. Nenhuma garantia de compatibilidade com todas as DAWs.
+
+## Novidade Beta 2
+
+Em Build Dataset, o treinamento compara o FIR de base, os modelos neurais existentes e cinco candidatos adaptativos (128/0, 256/0, 256/4, 256/8, 256/16: coeficientes/amostras de latência). O melhor modelo é escolhido pelo RMSE na validação. O VST3 informa ao host a latência adicional do modelo; a avaliação offline a compensa explicitamente. Não é necessário recapturar o dataset Beta 1. O relatório models.json contém adaptive_fir_trials e fidelity.json informa model_latency_samples. A seleção reutiliza a validação, não é teste independente. Os modelos condicionados permanecem inalterados.
