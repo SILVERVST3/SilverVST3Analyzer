@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import numpy as np
 from dataset import validate, read_float_wav
+from temporal import TemporalFeatures, transform, DEFAULT_LAGS, DEFAULT_TIMES_MS
 
 def features(x, taps):
     x=np.asarray(x,dtype=np.float64)
@@ -56,6 +57,29 @@ def mlp_train(clips,hidden=32,steps=800,batch=512,seed=42,lr=.003):
     return {"kind":"mlp","activation":"tanh","input_scale":scale,"output_scale":yscale,
             "w1":p[0].tolist(),"b1":p[1].tolist(),"w2":p[2].tolist(),"b2":p[3].tolist()}
 
+def temporal_train(clips,sample_rate,hidden=32,steps=800,batch=512,seed=42):
+    enriched=[(transform(x,sample_rate),y,warm) for x,y,warm in clips]
+    network=mlp_train(enriched,hidden=hidden,steps=steps,batch=batch,seed=seed)
+    return {"kind":"temporal_mlp","sample_rate":sample_rate,
+            "input_channels":clips[0][0].shape[1],"lags":list(DEFAULT_LAGS),
+            "times_ms":list(DEFAULT_TIMES_MS),"network":network}
+
+class TemporalPredictor:
+    """Retains input history across blocks; reset only at a clip/stream boundary."""
+    def __init__(self,model):
+        if model["kind"]!="temporal_mlp":
+            raise ValueError("Expected temporal MLP")
+        self.network=model["network"]
+        self.features=TemporalFeatures(model["sample_rate"],model["input_channels"],
+                                       model["lags"],model["times_ms"])
+    def reset(self):
+        self.features.reset()
+    def process(self,x):
+        f=self.features.process(x)
+        if not len(f):
+            return np.empty((0,len(self.network["b2"])),dtype=np.float64)
+        return predict(self.network,f)
+
 def predict(model,x):
     x=np.asarray(x,dtype=np.float64)
     out=[]
@@ -69,6 +93,10 @@ def predict(model,x):
         w1,b1,w2,b2=[np.asarray(model[k]) for k in ("w1","b1","w2","b2")]
         for i in range(0,len(x),4096):
             out.append((np.tanh(x[i:i+4096]/model["input_scale"]@w1+b1)@w2+b2)*model["output_scale"])
+    elif model["kind"]=="temporal_mlp":
+        runtime=TemporalPredictor(model)
+        for i in range(0,len(x),4096):
+            out.append(runtime.process(x[i:i+4096]))
     else: raise ValueError("Unknown model kind")
     y=np.concatenate(out)
     if not np.isfinite(y).all(): raise ValueError("Nonfinite prediction")
@@ -87,7 +115,7 @@ def evaluate(model,clips):
     if not count: raise ValueError("No evaluation frames")
     return {"rmse":float(np.sqrt(total_error/count)),"esr":total_error/total_ref if total_ref>1e-20 else None,"clips":details}
 
-def train_dataset(folder,taps=64,hidden=32,steps=800):
+def train_dataset(folder,taps=64,hidden=32,steps=800,include_temporal=True):
     folder=Path(folder)
     validation=validate(folder)
     manifest=json.loads((folder/"manifest.json").read_text(encoding="utf-8"))
@@ -98,6 +126,8 @@ def train_dataset(folder,taps=64,hidden=32,steps=800):
         if c["split"]=="train": train.append((x,y,warm))
         else: held.append((c["id"],x,y,warm))
     models=[fir_train(train,taps=taps),mlp_train(train,hidden=hidden,steps=steps)]
+    if include_temporal:
+        models.append(temporal_train(train,manifest["sample_rate"],hidden=hidden,steps=steps))
     for model in models: model["validation"]=evaluate(model,held)
     # Validation ranks the candidates; it is not an independent final test.
     best=min(models,key=lambda m:m["validation"]["rmse"])["kind"]
@@ -105,9 +135,9 @@ def train_dataset(folder,taps=64,hidden=32,steps=800):
             "plugin_version":manifest.get("plugin_version"),"sample_rate":manifest["sample_rate"],
             "input_channels":manifest["input_channels"],"output_channels":manifest["output_channels"],
             "alignment":manifest["alignment"],"parameter_mode":"fixed_snapshot","parameters":manifest["parameters"],
-            "training_config":{"fir_taps":taps,"mlp_hidden":hidden,"mlp_steps":steps,"seed":42},
+            "training_config":{"fir_taps":taps,"mlp_hidden":hidden,"mlp_steps":steps,"temporal_enabled":include_temporal,"seed":42},
             "dataset":validation,"models":models,"best_on_validation":best,
-            "warning":"Prototype fixed-setting models; no independent test set, dynamic controls, long memory or verified physical alignment. MLP is memoryless."}
+            "warning":"Prototype fixed-setting models; no independent test set, dynamic controls or verified physical alignment. Temporal MLP uses fixed causal lag and RMS features; it is not a general recurrent network."}
 
 def main():
     p=argparse.ArgumentParser()
@@ -116,8 +146,9 @@ def main():
     p.add_argument("--taps",type=int,default=64)
     p.add_argument("--hidden",type=int,default=32)
     p.add_argument("--steps",type=int,default=800)
+    p.add_argument("--no-temporal",action="store_true")
     a=p.parse_args()
-    report=train_dataset(a.folder,a.taps,a.hidden,a.steps)
+    report=train_dataset(a.folder,a.taps,a.hidden,a.steps,not a.no_temporal)
     a.output.write_text(json.dumps(report,indent=2,allow_nan=False),encoding="utf-8")
 
 if __name__=="__main__": main()
