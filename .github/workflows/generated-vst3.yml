@@ -3,13 +3,23 @@ on: [push, workflow_dispatch]
 jobs:
   build:
     runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        fixture: [conditioned, delayed]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
       - run: pip install -r Python/requirements.txt
-      - run: python Python/generator_smoke.py --output generated-smoke --fixture fixture.txt
+      - name: Generate test project
+        shell: pwsh
+        run: |
+          $extra = @()
+          if ("${{ matrix.fixture }}" -eq "delayed") { $extra += "--delayed" }
+          python Python/generator_smoke.py --output generated-smoke --fixture fixture.txt @extra
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - run: cmake -S generated-smoke -B generated-smoke/build -A x64
       - run: cmake --build generated-smoke/build --config Release --target SilverGenerated_VST3 SilverVst3Check SilverDatasetWorker --parallel 2
       - name: Load and validate generated plugin
@@ -34,7 +44,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: Generated-VST3-validation
+          name: Generated-VST3-validation-${{ matrix.fixture }}
           path: |
             validation-report.txt
             beta-capture/result.json
@@ -44,6 +54,6 @@ jobs:
           if-no-files-found: warn
       - uses: actions/upload-artifact@v4
         with:
-          name: SilverSyntheticTest-Windows-x64
+          name: SilverSyntheticTest-${{ matrix.fixture }}-Windows-x64
           path: generated-smoke/build/SilverGenerated_artefacts/Release/VST3/
           if-no-files-found: error
