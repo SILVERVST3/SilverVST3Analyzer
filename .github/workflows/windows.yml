@@ -7,8 +7,17 @@ jobs:
       - uses: actions/checkout@v4
       - run: cmake -S . -B build -A x64
       - run: cmake --build build --config Release --parallel 2
+      - name: Package modeling scripts beside Analyzer
+        shell: pwsh
+        run: |
+          $dest = "build/SilverAnalyzer_artefacts/Release/Python"
+          New-Item -ItemType Directory -Force -Path $dest | Out-Null
+          Get-ChildItem Python -Filter "*.py" | Where-Object { $_.Name -notlike "test_*" } | Copy-Item -Destination $dest
+          Copy-Item Python/requirements.txt -Destination $dest
       - uses: actions/upload-artifact@v4
         with:
           name: SilverAnalyzer-Windows-x64
-          path: build/SilverAnalyzer_artefacts/Release/*.exe
+          path: |
+            build/SilverAnalyzer_artefacts/Release/*.exe
+            build/SilverAnalyzer_artefacts/Release/Python/
           if-no-files-found: error
