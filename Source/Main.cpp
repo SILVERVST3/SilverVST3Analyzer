@@ -100,15 +100,17 @@ class Host final : public juce::Component {
         juce::MemoryBlock state; plugin->getStateInformation(state);
         if(state.getSize()==0) {info.setText("Parameter sweep requires a restorable plugin state."); return false;}
         std::vector<float> baseline;
+        std::vector<bool> verifyBaseline;
         for(auto* control:plugin->getParameters()) {
             if(!std::isfinite(control->getValue())) {info.setText("Invalid baseline value."); return false;}
             baseline.push_back(control->getValue());
+            verifyBaseline.push_back(control->isAutomatable() && !control->isMetaParameter());
         }
         const auto matchesBaseline=[&] {
             auto& controls=plugin->getParameters();
             if(static_cast<size_t>(controls.size())!=baseline.size()) return false;
             for(int i=0;i<controls.size();++i)
-                if(!std::isfinite(controls[i]->getValue()) || std::abs(controls[i]->getValue()-baseline[static_cast<size_t>(i)])>1e-4f) return false;
+                if(verifyBaseline[static_cast<size_t>(i)] && (!std::isfinite(controls[i]->getValue()) || std::abs(controls[i]->getValue()-baseline[static_cast<size_t>(i)])>1e-4f)) return false;
             return true;
         };
         const bool previousOffline=plugin->isNonRealtime();
