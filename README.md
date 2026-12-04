@@ -86,3 +86,15 @@ cmake --build generated-smoke/build --config Release --target SilverGenerated_VS
 ```
 
 Run SilverVst3Check with the VST3 bundle path and fixture.txt. These tests establish parity with a synthetic Python model, not sonic accuracy against a real reference effect. DAW compatibility, dynamic automation, measured latency/tails, real-time performance and reference fidelity still require independent validation.
+
+## Audio fidelity comparison
+
+Compare aligned float32 WAV renders of the same input with matched settings:
+
+```powershell
+python Python/fidelity.py reference.wav candidate.wav --output fidelity.json
+python Python/fidelity.py reference.wav candidate.wav --skip-seconds 1 --tone-hz 1000 --output tone-fidelity.json
+python Python/fidelity_dataset.py "C:\path\Silver-audio-dataset" models.json --output model-fidelity.json
+```
+
+Only supply --tone-hz for a steady single-tone test. Reports include residual RMSE/ESR, peak and RMS differences, windowed spectral band energy, coherent-bin relative phase, 20 ms RMS envelope errors, stereo correlation and mid/side ratios, and optional H2-H15 harmonic measurements below Nyquist. Undefined metrics are null; level calculations use a -300 dBFS numerical floor. No gain normalization or automatic alignment is applied. Use captures of the same stimulus and account for measured latency before comparing. Spectral energy differences are not an estimated transfer function and RMS envelopes do not identify attack/release constants. The dataset command supports fixed, single-control and dual-control training reports and evaluates Python predictions on held-out validation clips. This is separate from compiled-plugin parity tests and not a blind test or a perceptual similarity percentage.
