@@ -15,7 +15,7 @@ static juce::AudioChannelSet channels(int n) {
 }
 int main(int argc,char** argv) {
     try {
-        require(argc==3,"Usage: SilverVst3Check plugin.vst3 fixture.txt");
+        require(argc==3||argc==4,"Usage: SilverVst3Check plugin.vst3 fixture.txt [capture-job-folder]");
         juce::ScopedJuceInitialiser_GUI init;
         juce::AudioPluginFormatManager formats;
         formats.addDefaultFormats();
@@ -75,6 +75,27 @@ int main(int argc,char** argv) {
             flush.clear(); flushMidi.clear(); plugin->processBlock(flush,flushMidi);
             plugin->setStateInformation(state.getData(),static_cast<int>(state.getSize()));
             for(int c=0;c<nc;++c) require(std::abs(controls[c]->getValue()-positions[c])<1e-5f,"Control state round trip failed");
+            if(k==0 && argc==4) {
+                const auto jobFolder=juce::File::getCurrentWorkingDirectory().getChildFile(juce::String::fromUTF8(argv[3]));
+                require(jobFolder.createDirectory().wasOk(),"Cannot create capture fixture directory");
+                juce::PluginDescription description;plugin->fillInPluginDescription(description);
+                require(description.createXml()->writeTo(jobFolder.getChildFile("plugin.xml")),"Cannot write plugin description");
+                require(jobFolder.getChildFile("state.bin").replaceWithData(state.getData(),state.getSize()),"Cannot write state");
+                auto* job=new juce::DynamicObject();
+                job->setProperty("schema_version",1);job->setProperty("sample_rate",sr);
+                job->setProperty("inputs",ni);job->setProperty("outputs",no);
+                job->setProperty("a",-1);job->setProperty("b",-1);
+                juce::Array<juce::var> values;
+                for(auto* p:plugin->getParameters()) {
+                    auto* row=new juce::DynamicObject();
+                    auto* hosted=dynamic_cast<juce::HostedAudioProcessorParameter*>(p);
+                    row->setProperty("id",hosted?hosted->getParameterID():juce::String());
+                    row->setProperty("normalized",double(p->getValue()));
+                    values.add(juce::var(row));
+                }
+                job->setProperty("parameters",juce::var(values));
+                require(jobFolder.getChildFile("job.json").replaceWithText(juce::JSON::toString(juce::var(job))),"Cannot write job");
+            }
             plugin->reset();
             juce::MidiBuffer midi;
             juce::AudioBuffer<float> buffer(std::max(ni,no),block);
