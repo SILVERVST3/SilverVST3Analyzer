@@ -3,6 +3,7 @@ import argparse
 import numpy as np
 import shutil
 from conditioned import ConditionedPredictor
+from neural_engine import predict
 from pathlib import Path
 from generate_vst3 import create_project
 
@@ -10,6 +11,7 @@ def main():
     p=argparse.ArgumentParser()
     p.add_argument("--output",type=Path,required=True)
     p.add_argument("--fixture",type=Path)
+    p.add_argument("--delayed",action="store_true")
     a=p.parse_args()
     model={"kind":"conditioned_temporal_mlp","sample_rate":48000,"input_channels":2,
            "lags":[0,1],"times_ms":[10.0],"control_count":2,"conditioning":"2*position-1",
@@ -18,7 +20,15 @@ def main():
                       "b1":[0.,0.],"w2":[[1.,0.],[0.,1.]],"b2":[0.,0.]}}
     r={"schema_version":1,"alignment":"reported_latency_removed","sample_rate":48000,
        "input_channels":2,"output_channels":2,"parameter_mode":"dual_control","model":model}
-    create_project(r,a.output,"Silver Synthetic Test","Smt1")
+    if a.delayed:
+        weights=np.zeros((32,2))
+        weights[0,0]=.15; weights[8,0]=.7
+        weights[16,1]=.15; weights[24,1]=.7
+        model={"kind":"delayed_fir","taps":16,"latency_samples":8,
+               "weights":weights.tolist(),"bias":[0.,0.]}
+        r.pop("model")
+        r.update(parameter_mode="fixed_snapshot",models=[model],best_on_validation="delayed_fir")
+    create_project(r,a.output,"Silver Synthetic Delayed" if a.delayed else "Silver Synthetic Test","Smd1" if a.delayed else "Smt1")
     if a.fixture:
         source=Path(__file__).resolve().parents[1]/"Source"/"GeneratedVst3Check.cpp"
         shutil.copyfile(source,a.output/"Source"/source.name)
@@ -48,8 +58,11 @@ def write_fixture(model,path):
     with Path(path).open("w",encoding="utf-8") as f:
         f.write(str(len(cases))+"\n")
         for sr,block,p in cases:
-            y=ConditionedPredictor(model).process(x,p) if sr==48000 else x
-            f.write(" ".join(map(str,(sr,block,n,2,2,2,*p)))+"\n")
+            delayed=model["kind"]=="delayed_fir"
+            if delayed: p=()
+            y=(predict(model,x) if delayed else ConditionedPredictor(model).process(x,p)) if sr==48000 else x
+            latency=model.get("latency_samples",0) if sr==48000 else 0
+            f.write(" ".join(map(str,(sr,block,n,2,2,len(p),latency,*p)))+"\n")
             np.savetxt(f,np.column_stack((x,y)),fmt="%.10g")
 
 
