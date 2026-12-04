@@ -98,3 +98,15 @@ python Python/fidelity_dataset.py "C:\path\Silver-audio-dataset" models.json --o
 ```
 
 Only supply --tone-hz for a steady single-tone test. Reports include residual RMSE/ESR, peak and RMS differences, windowed spectral band energy, coherent-bin relative phase, 20 ms RMS envelope errors, stereo correlation and mid/side ratios, and optional H2-H15 harmonic measurements below Nyquist. Undefined metrics are null; level calculations use a -300 dBFS numerical floor. No gain normalization or automatic alignment is applied. Use captures of the same stimulus and account for measured latency before comparing. Spectral energy differences are not an estimated transfer function and RMS envelopes do not identify attack/release constants. The dataset command supports fixed, single-control and dual-control training reports and evaluates Python predictions on held-out validation clips. This is separate from compiled-plugin parity tests and not a blind test or a perceptual similarity percentage.
+
+## Integrated modeling workflow
+
+Extract the entire Windows Analyzer artifact, keeping the Python directory next to the executable. Install Python 3.11 x64 and NumPy into the interpreter you intend to use:
+
+```powershell
+python -m pip install -r Python/requirements.txt
+```
+
+In the Analyzer, capture a dataset using Build Dataset, Control Dataset or Dual Dataset. Enter the Python executable path (or python if it is on PATH), an original product name and a distinct four-character plugin code (e.g. Sm01). Click **Train + Export** and choose the completed dataset folder. The external Python process selects the correct trainer from the manifest, evaluates validation audio and generates a new Silver-model directory beside the dataset. It contains models.json, fidelity.json, status.json, pipeline.log and the Plugin source project. Open Output reveals the result in the file manager. Upload the contents of Plugin (including .github) to a separate repository to compile the VST3.
+
+The timer polls progress without blocking the GUI during Python training. Cancel Training terminates that child process; partial files are retained and status.json may still show the last running stage after cancellation. Do not treat such a directory as a complete result. Capture itself remains synchronous, and reference VST3 processing is not yet isolated. The pipeline creates sources even if validation errors are large; inspect fidelity.json before using them. A complete pipeline is not an audio quality certification. Python and NumPy are still prerequisites; the generated VST3 needs neither.
