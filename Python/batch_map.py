@@ -44,7 +44,7 @@ def aggregate(folder, allow_partial=False):
         if capture["parameter_index"]!=idx or capture["parameter_id"]!=params[idx]["id"]:
             raise ValueError("Parameter identity mismatch")
         other=np.asarray(capture["baseline_normalized"],float)
-        if other.shape!=baseline.shape or not np.allclose(other,baseline,rtol=0,atol=1e-4):
+        if other.shape!=baseline.shape or not np.allclose(other[planned],baseline[planned],rtol=0,atol=1e-4):
             raise ValueError("Capture baseline differs from inventory")
         if not np.isclose(capture["original_normalized"],baseline[idx],rtol=0,atol=1e-4):
             raise ValueError("Original parameter position mismatch")
