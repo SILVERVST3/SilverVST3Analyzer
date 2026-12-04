@@ -49,3 +49,12 @@ python Python/dual_conditioned.py "C:\path\Silver-dual-dataset" --output dual-mo
 ```
 
 36 clips contribute to training, 26 held-out clips contribute to validation (8 at unseen positions), and 16 clips are unused. The MLP receives the two centered normalized values in the order of the exported controls list. It uses up to 4096 sampled frames per training clip, 64 hidden units and 2000 Adam updates by default. This is a bounded fixed grid, not adaptive sampling or continuous automation training.
+
+## Export independent C++ inference
+
+```powershell
+python Python/export_cpp.py models.json --output Model.h
+python Python/export_cpp.py dual-model.json --output Model.h
+```
+
+For fixed-snapshot reports the default is the best validation candidate; use `--kind fir`, `--kind mlp` or `--kind temporal_mlp` to override. The header uses standard C++17 only and embeds weights as constants. Instantiate `silver_generated::Model` once per stream, call `reset()` at stream start and `process(input, controls)` per sample. Array dimensions and trained sample rate are available as static constants. Do not run at a different sample rate without a separately validated resampling path. Conditioned models take normalized control values in training order. The exported model has no Python dependency, no allocation per sample, and retains causal history between calls. It is not yet a JUCE plugin or an independently validated real-time product. C++ parity tests compile generated headers using g++/clang++ on the analysis runner.
