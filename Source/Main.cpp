@@ -1,4 +1,5 @@
 #include <juce_audio_utils/juce_audio_utils.h>
+#include "DatasetCapture.h"
 #include <cmath>
 #include <fstream>
 #include <iomanip>
@@ -23,6 +24,7 @@ class Host final : public juce::Component {
     juce::TextButton paramExport{"Export Parameters"}, paramSweep{"Parameter Sweep"}, paramBatch{"Map All"};
     juce::ComboBox parameter, parameterB;
     juce::TextButton interaction{"Interaction Test"};
+    juce::TextButton dataset{"Build Dataset"};
     juce::ComboBox signal, rate;
     juce::Slider level;
     juce::Label levelLabel{"levelLabel","Peak dBFS"};
@@ -821,7 +823,7 @@ class Host final : public juce::Component {
 public:
     Host() {
         formats.addDefaultFormats();
-        addAndMakeVisible(run); addAndMakeVisible(sweep); addAndMakeVisible(imd); addAndMakeVisible(spectral); addAndMakeVisible(dynamic); addAndMakeVisible(history); addAndMakeVisible(paramExport); addAndMakeVisible(paramSweep); addAndMakeVisible(paramBatch); addAndMakeVisible(parameter); addAndMakeVisible(parameterB); addAndMakeVisible(interaction);
+        addAndMakeVisible(run); addAndMakeVisible(sweep); addAndMakeVisible(imd); addAndMakeVisible(spectral); addAndMakeVisible(dynamic); addAndMakeVisible(history); addAndMakeVisible(paramExport); addAndMakeVisible(paramSweep); addAndMakeVisible(paramBatch); addAndMakeVisible(parameter); addAndMakeVisible(parameterB); addAndMakeVisible(interaction); addAndMakeVisible(dataset);
         parameterB.setTextWhenNothingSelected("Select second parameter"); addAndMakeVisible(signal);
         parameter.setTextWhenNothingSelected("Select parameter"); addAndMakeVisible(rate);
         addAndMakeVisible(level); addAndMakeVisible(levelLabel);
@@ -890,6 +892,17 @@ public:
             saveChooser->launchAsync(juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles | juce::FileBrowserComponent::warnAboutOverwriting,
                 [safe=juce::Component::SafePointer<Host>(this),a,b](const juce::FileChooser& c){if(safe!=nullptr && c.getResult()!=juce::File{}) safe->captureInteraction(c.getResult().withFileExtension("json"),a,b);});
         };
+        dataset.onClick=[this] {
+            if(!plugin) {info.setText("Load a VST3 first"); return;}
+            saveChooser=std::make_unique<juce::FileChooser>("Choose dataset parent folder",juce::File::getSpecialLocation(juce::File::userDocumentsDirectory));
+            saveChooser->launchAsync(juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectDirectories,
+                [safe=juce::Component::SafePointer<Host>(this)](const juce::FileChooser& c) {
+                    if(safe!=nullptr && safe->plugin && c.getResult().isDirectory()) {
+                        const int sr=safe->rate.getSelectedId()==2?44100:safe->rate.getSelectedId()==3?96000:48000;
+                        safe->info.setText(silver::captureDataset(*safe->plugin,safe->formats,c.getResult(),sr));
+                    }
+                });
+        };
         addAndMakeVisible(open); addAndMakeVisible(info);
         info.setMultiLine(true); info.setReadOnly(true);
         open.onClick = [this] {
@@ -925,7 +938,7 @@ public:
         signal.setBounds(toolbar.removeFromLeft(160)); rate.setBounds(toolbar.removeFromLeft(120)); run.setBounds(toolbar.removeFromLeft(160)); levelLabel.setBounds(toolbar.removeFromLeft(85)); level.setBounds(toolbar.removeFromLeft(220)); sweep.setBounds(toolbar.removeFromLeft(140)); r.removeFromTop(4);
         auto second=r.removeFromTop(32); imd.setBounds(second.removeFromLeft(140)); spectral.setBounds(second.removeFromLeft(160)); dynamic.setBounds(second.removeFromLeft(160)); history.setBounds(second.removeFromLeft(160)); r.removeFromTop(4);
         auto third=r.removeFromTop(32); paramExport.setBounds(third.removeFromLeft(170)); parameter.setBounds(third.removeFromLeft(320)); paramSweep.setBounds(third.removeFromLeft(160)); paramBatch.setBounds(third.removeFromLeft(130)); r.removeFromTop(4);
-        auto fourth=r.removeFromTop(32); parameterB.setBounds(fourth.removeFromLeft(320)); interaction.setBounds(fourth.removeFromLeft(170)); r.removeFromTop(8);
+        auto fourth=r.removeFromTop(32); parameterB.setBounds(fourth.removeFromLeft(320)); interaction.setBounds(fourth.removeFromLeft(170)); dataset.setBounds(fourth.removeFromLeft(170)); r.removeFromTop(8);
         info.setBounds(r.removeFromLeft(r.getWidth()/3)); r.removeFromLeft(8);
         if (editor) editor->setTopLeftPosition(r.getX(), r.getY());
     }
