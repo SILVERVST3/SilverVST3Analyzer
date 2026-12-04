@@ -63,11 +63,16 @@ int main(int argc,char** argv) {
                 controls.push_back(match);
                 match->setValueNotifyingHost(positions[c]);
             }
+            // Deliver queued VST3 parameter changes to the processor before saving.
+            juce::AudioBuffer<float> flush(std::max(ni,no),block);
+            juce::MidiBuffer flushMidi;
+            flush.clear(); plugin->processBlock(flush,flushMidi);
             // Exercise state round trip before rendering; parameters must survive serialization.
             juce::MemoryBlock state;
             plugin->getStateInformation(state);
             require(state.getSize()>0,"Empty plugin state");
             for(int c=0;c<nc;++c) controls[c]->setValueNotifyingHost(positions[c]>.5f?0.f:1.f);
+            flush.clear(); flushMidi.clear(); plugin->processBlock(flush,flushMidi);
             plugin->setStateInformation(state.getData(),static_cast<int>(state.getSize()));
             for(int c=0;c<nc;++c) require(std::abs(controls[c]->getValue()-positions[c])<1e-5f,"Control state round trip failed");
             plugin->reset();
