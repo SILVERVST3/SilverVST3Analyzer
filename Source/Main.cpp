@@ -20,10 +20,175 @@ class Host final : public juce::Component {
     juce::TextButton spectral{"Frequency Sweep"};
     juce::TextButton dynamic{"Dynamic Step"};
     juce::TextButton history{"Dynamic Probe"};
+    juce::TextButton paramExport{"Export Parameters"}, paramSweep{"Parameter Sweep"};
+    juce::ComboBox parameter;
     juce::ComboBox signal, rate;
     juce::Slider level;
     juce::Label levelLabel{"levelLabel","Peak dBFS"};
     std::unique_ptr<juce::FileChooser> saveChooser;
+    static juce::String parameterId(juce::AudioProcessorParameter& p) {
+        if(auto* hosted=dynamic_cast<juce::HostedAudioProcessorParameter*>(&p)) return hosted->getParameterID();
+        return {};
+    }
+    void refreshParameters() {
+        parameter.clear(juce::dontSendNotification);
+        if(!plugin) return;
+        auto& params=plugin->getParameters();
+        for(int i=0;i<params.size();++i)
+            if(params[i]->isAutomatable() && !params[i]->isMetaParameter())
+                parameter.addItem(juce::String(i)+": "+params[i]->getName(128),i+1);
+    }
+    void exportParameters(const juce::File& file) {
+        if(!plugin) return;
+        juce::Array<juce::var> rows;
+        auto& params=plugin->getParameters();
+        for(int i=0;i<params.size();++i) {
+            auto& p=*params[i];
+            auto* row=new juce::DynamicObject();
+            row->setProperty("index",i);
+            row->setProperty("id",parameterId(p));
+            row->setProperty("name",p.getName(128));
+            row->setProperty("unit",p.getLabel());
+            row->setProperty("normalized",double(p.getValue()));
+            row->setProperty("default_normalized",double(p.getDefaultValue()));
+            row->setProperty("display",p.getCurrentValueAsText());
+            row->setProperty("steps",p.getNumSteps());
+            row->setProperty("discrete",p.isDiscrete());
+            row->setProperty("boolean",p.isBoolean());
+            row->setProperty("automatable",p.isAutomatable());
+            row->setProperty("meta",p.isMetaParameter());
+            rows.add(juce::var(row));
+        }
+        auto* root=new juce::DynamicObject();
+        root->setProperty("schema_version",1);
+        root->setProperty("plugin",plugin->getName());
+        juce::PluginDescription desc; plugin->fillInPluginDescription(desc);
+        root->setProperty("manufacturer",desc.manufacturerName);
+        root->setProperty("plugin_version",desc.version);
+        root->setProperty("plugin_identifier",desc.createIdentifierString());
+        root->setProperty("parameters",juce::var(rows));
+        const bool ok=file.replaceWithText(juce::JSON::toString(juce::var(root)));
+        info.setText(juce::String(ok?"Parameter inventory saved: ":"Cannot write inventory: ")+file.getFullPathName());
+    }
+    void captureParameter(const juce::File& file, int index) {
+        if(!plugin || index<0 || index>=plugin->getParameters().size()) return;
+        auto* p=plugin->getParameters()[index];
+        if(!p->isAutomatable() || p->isMetaParameter()) {info.setText("Select an automatable non-meta parameter."); return;}
+        const auto id=parameterId(*p);
+        const float original=p->getValue();
+        if(!std::isfinite(original)) {info.setText("Invalid initial parameter value."); return;}
+        const int steps=p->getNumSteps();
+        const bool discrete=p->isDiscrete() || p->isBoolean();
+        std::vector<float> values;
+        if(discrete && steps>=2 && steps<=16) {
+            for(int k=0;k<steps;++k) values.push_back(float(k)/float(steps-1));
+        } else {
+            for(int k=0;k<=4;++k) {
+                float v=float(k)/4.0f;
+                if(discrete && steps>1) v=static_cast<float>(std::round(double(v)*(steps-1))/(steps-1));
+                values.push_back(v);
+            }
+        }
+        values.push_back(original);
+        std::sort(values.begin(),values.end());
+        values.erase(std::unique(values.begin(),values.end(),[](float a,float b){return std::abs(a-b)<1e-6f;}),values.end());
+        const int sr=rate.getSelectedId()==2 ? 44100 : rate.getSelectedId()==3 ? 96000 : 48000;
+        constexpr int block=512;
+        const int inputs=plugin->getTotalNumInputChannels(), outputs=plugin->getTotalNumOutputChannels();
+        if(inputs<1 || inputs>2 || outputs<1 || outputs>2) {info.setText("Parameter sweep supports mono/stereo effects only."); return;}
+        juce::MemoryBlock state; plugin->getStateInformation(state);
+        if(state.getSize()==0) {info.setText("Parameter sweep requires a restorable plugin state."); return;}
+        const bool previousOffline=plugin->isNonRealtime();
+        const double previousRate=plugin->getSampleRate();
+        const int previousBlock=plugin->getBlockSize();
+        auto restore=[&] {
+            plugin->releaseResources();
+            plugin->setStateInformation(state.getData(),static_cast<int>(state.getSize()));
+            plugin->setNonRealtime(previousOffline);
+            plugin->prepareToPlay(previousRate>0?previousRate:48000.0,previousBlock>0?previousBlock:512);
+            plugin->reset();
+        };
+        juce::Array<juce::var> rows;
+        const int count=((sr*2+block-1)/block)*block, window=sr/2;
+        juce::AudioBuffer<float> audio(juce::jmax(inputs,outputs),block);
+        juce::MidiBuffer midi;
+        bool valid=true;
+        for(float v:values) {
+            if(!valid) break;
+            for(int hz:{100,1000,10000}) {
+                if(!valid) break;
+                for(int dB:{-36,-12}) {
+                    plugin->releaseResources();
+                    plugin->setStateInformation(state.getData(),static_cast<int>(state.getSize()));
+                    plugin->setNonRealtime(true); plugin->prepareToPlay(sr,block); plugin->reset();
+                    auto& params=plugin->getParameters();
+                    if(index>=params.size() || parameterId(*params[index])!=id) {valid=false; break;}
+                    auto* current=params[index];
+                    current->setValueNotifyingHost(v);
+                    if(plugin->getTotalNumInputChannels()!=inputs || plugin->getTotalNumOutputChannels()!=outputs) {valid=false; break;}
+                    const int latency=plugin->getLatencySamples();
+                    const double amp=std::pow(10.0,dB/20.0);
+                    double ss[2]{},cc[2]{},power[2]{},dc[2]{};
+                    for(int start=0;start<count && valid;start+=block) {
+                        if(plugin->getTotalNumInputChannels()!=inputs || plugin->getTotalNumOutputChannels()!=outputs) {valid=false; break;}
+                        audio.clear(); midi.clear();
+                        for(int i=0;i<block;++i) {
+                            const float x=static_cast<float>(amp*std::sin(juce::MathConstants<double>::twoPi*hz*(start+i)/sr));
+                            for(int c=0;c<inputs;++c) audio.setSample(c,i,x);
+                        }
+                        plugin->processBlock(audio,midi);
+                        for(int i=0;i<block;++i) {
+                            const int n=start+i;
+                            const double angle=juce::MathConstants<double>::twoPi*hz*n/sr;
+                            for(int c=0;c<outputs;++c) {
+                                const double y=audio.getSample(c,i);
+                                if(!std::isfinite(y)) {valid=false; continue;}
+                                if(n<count-window) continue;
+                                ss[c]+=y*std::sin(angle); cc[c]+=y*std::cos(angle); power[c]+=y*y; dc[c]+=y;
+                            }
+                        }
+                    }
+                    if(!valid || plugin->getLatencySamples()!=latency || !std::isfinite(current->getValue())) {valid=false; break;}
+                    for(int c=0;c<outputs;++c) {
+                        const double a=2*std::hypot(ss[c],cc[c])/window;
+                        const double mean=dc[c]/window, ms=power[c]/window, fundamental=a*a/2;
+                        auto* row=new juce::DynamicObject();
+                        row->setProperty("requested_normalized",double(v));
+                        row->setProperty("observed_normalized",double(current->getValue()));
+                        row->setProperty("display",current->getCurrentValueAsText());
+                        row->setProperty("frequency_hz",hz);
+                        row->setProperty("input_peak_dbfs",dB);
+                        row->setProperty("output_channel",c);
+                        row->setProperty("latency_samples",latency);
+                        row->setProperty("output_rms",std::sqrt(ms));
+                        if(a>1e-12) {
+                            row->setProperty("fundamental_gain_db",20*std::log10(a/amp));
+                            row->setProperty("thdn_percent",100*std::sqrt(std::max(0.0,ms-mean*mean-fundamental)/fundamental));
+                        } else {
+                            row->setProperty("fundamental_gain_db",juce::var());
+                            row->setProperty("thdn_percent",juce::var());
+                        }
+                        rows.add(juce::var(row));
+                    }
+                }
+            }
+        }
+        restore();
+        if(!valid) {info.setText("Parameter sweep aborted: invalid samples, latency or layout changed."); return;}
+        auto* root=new juce::DynamicObject();
+        root->setProperty("schema_version",1);
+        root->setProperty("plugin",plugin->getName());
+        juce::PluginDescription desc; plugin->fillInPluginDescription(desc);
+        root->setProperty("plugin_identifier",desc.createIdentifierString());
+        root->setProperty("plugin_version",desc.version);
+        root->setProperty("parameter_index",index);
+        root->setProperty("parameter_id",id);
+        root->setProperty("original_normalized",double(original));
+        root->setProperty("sample_rate",sr);
+        root->setProperty("rows",juce::var(rows));
+        const bool ok=file.replaceWithText(juce::JSON::toString(juce::var(root)));
+        info.setText(juce::String(ok?"Parameter sweep saved: ":"Cannot write parameter sweep: ")+file.getFullPathName());
+    }
     void captureHistory(const juce::File& file) {
         if (!plugin) return;
         const int sr=rate.getSelectedId()==2 ? 44100 : rate.getSelectedId()==3 ? 96000 : 48000;
@@ -463,7 +628,8 @@ class Host final : public juce::Component {
 public:
     Host() {
         formats.addDefaultFormats();
-        addAndMakeVisible(run); addAndMakeVisible(sweep); addAndMakeVisible(imd); addAndMakeVisible(spectral); addAndMakeVisible(dynamic); addAndMakeVisible(history); addAndMakeVisible(signal); addAndMakeVisible(rate);
+        addAndMakeVisible(run); addAndMakeVisible(sweep); addAndMakeVisible(imd); addAndMakeVisible(spectral); addAndMakeVisible(dynamic); addAndMakeVisible(history); addAndMakeVisible(paramExport); addAndMakeVisible(paramSweep); addAndMakeVisible(parameter); addAndMakeVisible(signal);
+        parameter.setTextWhenNothingSelected("Select parameter"); addAndMakeVisible(rate);
         addAndMakeVisible(level); addAndMakeVisible(levelLabel);
         level.setRange(-60.0,0.0,0.1); level.setValue(-12.0); level.setSliderStyle(juce::Slider::LinearHorizontal); level.setTextBoxStyle(juce::Slider::TextBoxRight,false,65,24);
         signal.addItem("Sine 1 kHz",1); signal.addItem("Impulse",2); signal.addItem("Log sweep",3); signal.addItem("White noise",4); signal.setSelectedId(1);
@@ -504,6 +670,19 @@ public:
             saveChooser->launchAsync(juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles | juce::FileBrowserComponent::warnAboutOverwriting,
                 [safe=juce::Component::SafePointer<Host>(this)](const juce::FileChooser& c) { if(safe!=nullptr && c.getResult()!=juce::File{}) safe->captureHistory(c.getResult().withFileExtension("csv")); });
         };
+        paramExport.onClick=[this] {
+            if(!plugin) {info.setText("Load a VST3 first"); return;}
+            saveChooser=std::make_unique<juce::FileChooser>("Export parameters",juce::File::getSpecialLocation(juce::File::userDocumentsDirectory).getChildFile("parameters.json"),"*.json");
+            saveChooser->launchAsync(juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles | juce::FileBrowserComponent::warnAboutOverwriting,
+                [safe=juce::Component::SafePointer<Host>(this)](const juce::FileChooser& c){if(safe!=nullptr && c.getResult()!=juce::File{}) safe->exportParameters(c.getResult().withFileExtension("json"));});
+        };
+        paramSweep.onClick=[this] {
+            const int index=parameter.getSelectedId()-1;
+            if(!plugin || index<0) {info.setText("Select an automatable parameter first"); return;}
+            saveChooser=std::make_unique<juce::FileChooser>("Save parameter sweep",juce::File::getSpecialLocation(juce::File::userDocumentsDirectory).getChildFile("parameter-sweep.json"),"*.json");
+            saveChooser->launchAsync(juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles | juce::FileBrowserComponent::warnAboutOverwriting,
+                [safe=juce::Component::SafePointer<Host>(this),index](const juce::FileChooser& c){if(safe!=nullptr && c.getResult()!=juce::File{}) safe->captureParameter(c.getResult().withFileExtension("json"),index);});
+        };
         addAndMakeVisible(open); addAndMakeVisible(info);
         info.setMultiLine(true); info.setReadOnly(true);
         open.onClick = [this] {
@@ -517,7 +696,7 @@ public:
     }
     ~Host() override { editor.reset(); if (plugin) plugin->releaseResources(); }
     void load(const juce::File& file) {
-        editor.reset(); if (plugin) plugin->releaseResources(); plugin.reset();
+        editor.reset(); if (plugin) plugin->releaseResources(); plugin.reset(); refreshParameters();
         juce::OwnedArray<juce::PluginDescription> types;
         for (auto* format : formats.getFormats())
             if (format->getName() == "VST3") format->findAllTypesForFile(types, file.getFullPathName());
@@ -528,7 +707,7 @@ public:
         plugin->prepareToPlay(48000.0, 512);
         juce::String report = plugin->getName() + "\nLatency: " + juce::String(plugin->getLatencySamples()) + " samples\n";
         for (auto* p : plugin->getParameters()) report += p->getName(128) + ": " + p->getCurrentValueAsText() + "\n";
-        info.setText(report);
+        info.setText(report); refreshParameters();
         if (plugin->hasEditor()) { editor.reset(plugin->createEditorIfNeeded()); if (editor) addAndMakeVisible(*editor); }
         resized();
     }
@@ -537,7 +716,8 @@ public:
         open.setBounds(r.removeFromTop(36)); r.removeFromTop(8);
         auto toolbar=r.removeFromTop(32);
         signal.setBounds(toolbar.removeFromLeft(160)); rate.setBounds(toolbar.removeFromLeft(120)); run.setBounds(toolbar.removeFromLeft(160)); levelLabel.setBounds(toolbar.removeFromLeft(85)); level.setBounds(toolbar.removeFromLeft(220)); sweep.setBounds(toolbar.removeFromLeft(140)); r.removeFromTop(4);
-        auto second=r.removeFromTop(32); imd.setBounds(second.removeFromLeft(140)); spectral.setBounds(second.removeFromLeft(160)); dynamic.setBounds(second.removeFromLeft(160)); history.setBounds(second.removeFromLeft(160)); r.removeFromTop(8);
+        auto second=r.removeFromTop(32); imd.setBounds(second.removeFromLeft(140)); spectral.setBounds(second.removeFromLeft(160)); dynamic.setBounds(second.removeFromLeft(160)); history.setBounds(second.removeFromLeft(160)); r.removeFromTop(4);
+        auto third=r.removeFromTop(32); paramExport.setBounds(third.removeFromLeft(170)); parameter.setBounds(third.removeFromLeft(320)); paramSweep.setBounds(third.removeFromLeft(160)); r.removeFromTop(8);
         info.setBounds(r.removeFromLeft(r.getWidth()/3)); r.removeFromLeft(8);
         if (editor) editor->setTopLeftPosition(r.getX(), r.getY());
     }
