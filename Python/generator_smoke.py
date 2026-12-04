@@ -22,12 +22,18 @@ def main():
     if a.fixture:
         source=Path(__file__).resolve().parents[1]/"Source"/"GeneratedVst3Check.cpp"
         shutil.copyfile(source,a.output/"Source"/source.name)
+        for filename in ("DatasetWorker.cpp","DatasetCapture.h"):
+            shutil.copyfile(source.parent/filename,a.output/"Source"/filename)
         with (a.output/"CMakeLists.txt").open("a",encoding="utf-8") as f:
             f.write("""
 juce_add_console_app(SilverVst3Check PRODUCT_NAME "SilverVst3Check")
 target_sources(SilverVst3Check PRIVATE Source/GeneratedVst3Check.cpp)
 target_compile_definitions(SilverVst3Check PRIVATE JUCE_PLUGINHOST_VST3=1 JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0)
 target_link_libraries(SilverVst3Check PRIVATE juce::juce_audio_utils juce::juce_recommended_config_flags)
+juce_add_console_app(SilverDatasetWorker PRODUCT_NAME "SilverDatasetWorker")
+target_sources(SilverDatasetWorker PRIVATE Source/DatasetWorker.cpp)
+target_compile_definitions(SilverDatasetWorker PRIVATE JUCE_PLUGINHOST_VST3=1 JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0)
+target_link_libraries(SilverDatasetWorker PRIVATE juce::juce_audio_utils juce::juce_audio_processors juce::juce_recommended_config_flags)
 """)
         write_fixture(model,a.fixture)
 
