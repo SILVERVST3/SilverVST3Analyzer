@@ -5,6 +5,8 @@
 #include <locale>
 #include <sstream>
 #include <limits>
+#include <vector>
+#include <algorithm>
 class Host final : public juce::Component {
     juce::AudioPluginFormatManager formats;
     std::unique_ptr<juce::AudioPluginInstance> plugin;
@@ -15,10 +17,96 @@ class Host final : public juce::Component {
     juce::TextButton run{"Capture CSV"};
     juce::TextButton sweep{"Level Sweep"};
     juce::TextButton imd{"IMD Sweep"};
+    juce::TextButton spectral{"Frequency Sweep"};
     juce::ComboBox signal, rate;
     juce::Slider level;
     juce::Label levelLabel{"levelLabel","Peak dBFS"};
     std::unique_ptr<juce::FileChooser> saveChooser;
+    void captureSpectral(const juce::File& file) {
+        if (!plugin) return;
+        const int sr = rate.getSelectedId()==2 ? 44100 : rate.getSelectedId()==3 ? 96000 : 48000;
+        constexpr int block=512;
+        const int inputs=plugin->getTotalNumInputChannels(), outputs=plugin->getTotalNumOutputChannels();
+        if(inputs<1 || inputs>2 || outputs<1 || outputs>2) {
+            info.setText("Frequency sweep supports mono/stereo effects only."); return;
+        }
+        constexpr int frequencies[]={20,50,100,200,500,1000,2000,5000,10000,15000,18000,20000};
+        constexpr int levels[]={-36,-18,-6};
+        const int window=sr/2, count=((sr*2+block-1)/block)*block, begin=count-window;
+        juce::MemoryBlock state; plugin->getStateInformation(state);
+        std::ostringstream csv; csv.imbue(std::locale::classic()); csv << std::setprecision(10);
+        csv << "sample_rate,frequency_hz,input_peak_dbfs,output_channel,latency_samples,output_rms_dbfs,fundamental_gain_db,thd_inband_percent,highest_inband_harmonic,folded_candidates_count,folded_candidates_percent,folded_candidate_frequencies_hz\n";
+        const auto db=[](double a){return 20.0*std::log10(juce::jmax(1e-15,a));};
+        juce::AudioBuffer<float> audio(juce::jmax(inputs,outputs),block);
+        juce::MidiBuffer midi;
+        bool valid=true;
+        for(int hz:frequencies) {
+            if(!valid) break;
+            std::vector<int> bins{hz};
+            int highest=1;
+            for(int h=2;h<=15 && 2*h*hz<sr;++h) { bins.push_back(h*hz); highest=h; }
+            const auto directCount=bins.size();
+            // Only distinct folded harmonic frequencies, excluding DC, Nyquist and direct harmonics.
+            for(int h=highest+1;h<=15;++h) {
+                const int wrapped=(h*hz)%sr;
+                const int folded=std::min(wrapped,sr-wrapped);
+                if(folded>0 && 2*folded<sr && std::find(bins.begin(),bins.end(),folded)==bins.end()) bins.push_back(folded);
+            }
+            for(int dB:levels) {
+                if(!valid) break;
+                plugin->releaseResources();
+                if(state.getSize()>0) plugin->setStateInformation(state.getData(),static_cast<int>(state.getSize()));
+                plugin->setNonRealtime(true); plugin->prepareToPlay(sr,block); plugin->reset();
+                if(plugin->getTotalNumInputChannels()!=inputs || plugin->getTotalNumOutputChannels()!=outputs) {valid=false; break;}
+                const double amp=std::pow(10.0,dB/20.0);
+                std::vector<double> ss[2], cc[2];
+                for(int c=0;c<outputs;++c) {ss[c].resize(bins.size()); cc[c].resize(bins.size());}
+                double power[2]{};
+                for(int start=0;start<count && valid;start+=block) {
+                    audio.clear(); midi.clear();
+                    for(int i=0;i<block;++i) {
+                        const float x=static_cast<float>(amp*std::sin(juce::MathConstants<double>::twoPi*hz*(start+i)/sr));
+                        for(int c=0;c<inputs;++c) audio.setSample(c,i,x);
+                    }
+                    plugin->processBlock(audio,midi);
+                    for(int i=0;i<block;++i) {
+                        for(int c=0;c<outputs;++c) if(!std::isfinite(audio.getSample(c,i))) valid=false;
+                        if(start+i<begin || !valid) continue;
+                        for(int c=0;c<outputs;++c) {const double y=audio.getSample(c,i); power[c]+=y*y;}
+                        for(size_t b=0;b<bins.size();++b) {
+                            const double angle=juce::MathConstants<double>::twoPi*bins[b]*(start+i)/sr;
+                            const double sn=std::sin(angle), cs=std::cos(angle);
+                            for(int c=0;c<outputs;++c) {const double y=audio.getSample(c,i); ss[c][b]+=y*sn; cc[c][b]+=y*cs;}
+                        }
+                    }
+                }
+                if(!valid) break;
+                for(int c=0;c<outputs;++c) {
+                    const double fundamental=2*std::hypot(ss[c][0],cc[c][0])/window;
+                    double harmonics=0, foldedPower=0;
+                    for(size_t b=1;b<bins.size();++b) {
+                        const double a=2*std::hypot(ss[c][b],cc[c][b])/window;
+                        if(b<directCount) harmonics+=a*a; else foldedPower+=a*a;
+                    }
+                    csv << sr << ',' << hz << ',' << dB << ',' << c << ',' << plugin->getLatencySamples() << ',' << db(std::sqrt(power[c]/window)) << ',';
+                    if(fundamental>1e-12) csv << db(fundamental/amp);
+                    csv << ',';
+                    if(fundamental>1e-12 && highest>1) csv << 100*std::sqrt(harmonics)/fundamental;
+                    csv << ',' << highest << ',' << bins.size()-directCount << ',';
+                    if(fundamental>1e-12 && bins.size()>directCount) csv << 100*std::sqrt(foldedPower)/fundamental;
+                    csv << ',';
+                    for(size_t b=directCount;b<bins.size();++b) {if(b>directCount) csv << ';'; csv << bins[b];}
+                    csv << '\n';
+                }
+            }
+        }
+        plugin->releaseResources();
+        if(state.getSize()>0) plugin->setStateInformation(state.getData(),static_cast<int>(state.getSize()));
+        plugin->prepareToPlay(sr,block); plugin->reset();
+        if(!valid) {info.setText("Frequency sweep aborted: invalid samples or changed layout."); return;}
+        if(!file.replaceWithText(juce::String(csv.str()))) {info.setText("Cannot write frequency CSV"); return;}
+        info.setText("Frequency sweep saved: "+file.getFullPathName()+"\n36 frequency/level combinations, per-channel gain and in-band THD.\nFolded harmonic candidates are alias indicators, not proof of aliasing.");
+    }
     void captureIMD(const juce::File& file) {
         if (!plugin) return;
         const double sr = rate.getSelectedId()==2 ? 44100.0 : rate.getSelectedId()==3 ? 96000.0 : 48000.0;
@@ -246,7 +334,7 @@ class Host final : public juce::Component {
 public:
     Host() {
         formats.addDefaultFormats();
-        addAndMakeVisible(run); addAndMakeVisible(sweep); addAndMakeVisible(imd); addAndMakeVisible(signal); addAndMakeVisible(rate);
+        addAndMakeVisible(run); addAndMakeVisible(sweep); addAndMakeVisible(imd); addAndMakeVisible(spectral); addAndMakeVisible(signal); addAndMakeVisible(rate);
         addAndMakeVisible(level); addAndMakeVisible(levelLabel);
         level.setRange(-60.0,0.0,0.1); level.setValue(-12.0); level.setSliderStyle(juce::Slider::LinearHorizontal); level.setTextBoxStyle(juce::Slider::TextBoxRight,false,65,24);
         signal.addItem("Sine 1 kHz",1); signal.addItem("Impulse",2); signal.addItem("Log sweep",3); signal.addItem("White noise",4); signal.setSelectedId(1);
@@ -268,6 +356,12 @@ public:
             saveChooser=std::make_unique<juce::FileChooser>("Save IMD sweep",juce::File::getSpecialLocation(juce::File::userDocumentsDirectory).getChildFile("imd-sweep.csv"),"*.csv");
             saveChooser->launchAsync(juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles | juce::FileBrowserComponent::warnAboutOverwriting,
                 [safe=juce::Component::SafePointer<Host>(this)](const juce::FileChooser& c) { if(safe!=nullptr && c.getResult()!=juce::File{}) safe->captureIMD(c.getResult().withFileExtension("csv")); });
+        };
+        spectral.onClick=[this] {
+            if (!plugin) { info.setText("Load a VST3 first"); return; }
+            saveChooser=std::make_unique<juce::FileChooser>("Save frequency sweep",juce::File::getSpecialLocation(juce::File::userDocumentsDirectory).getChildFile("frequency-sweep.csv"),"*.csv");
+            saveChooser->launchAsync(juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles | juce::FileBrowserComponent::warnAboutOverwriting,
+                [safe=juce::Component::SafePointer<Host>(this)](const juce::FileChooser& c) { if(safe!=nullptr && c.getResult()!=juce::File{}) safe->captureSpectral(c.getResult().withFileExtension("csv")); });
         };
         addAndMakeVisible(open); addAndMakeVisible(info);
         info.setMultiLine(true); info.setReadOnly(true);
@@ -302,7 +396,7 @@ public:
         open.setBounds(r.removeFromTop(36)); r.removeFromTop(8);
         auto toolbar=r.removeFromTop(32);
         signal.setBounds(toolbar.removeFromLeft(160)); rate.setBounds(toolbar.removeFromLeft(120)); run.setBounds(toolbar.removeFromLeft(160)); levelLabel.setBounds(toolbar.removeFromLeft(85)); level.setBounds(toolbar.removeFromLeft(220)); sweep.setBounds(toolbar.removeFromLeft(140)); r.removeFromTop(4);
-        imd.setBounds(r.removeFromTop(32).removeFromLeft(140)); r.removeFromTop(8);
+        auto second=r.removeFromTop(32); imd.setBounds(second.removeFromLeft(140)); spectral.setBounds(second.removeFromLeft(160)); r.removeFromTop(8);
         info.setBounds(r.removeFromLeft(r.getWidth()/3)); r.removeFromLeft(8);
         if (editor) editor->setTopLeftPosition(r.getX(), r.getY());
     }
