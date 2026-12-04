@@ -14,5 +14,7 @@ juce_add_console_app(SilverDatasetWorker PRODUCT_NAME "SilverDatasetWorker")
 target_sources(SilverDatasetWorker PRIVATE Source/DatasetWorker.cpp)
 target_compile_definitions(SilverDatasetWorker PRIVATE JUCE_PLUGINHOST_VST3=1 JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0)
 target_link_libraries(SilverDatasetWorker PRIVATE juce::juce_audio_utils juce::juce_audio_processors juce::juce_recommended_config_flags)
+add_dependencies(SilverAnalyzer SilverDatasetWorker)
 add_custom_command(TARGET SilverAnalyzer POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:SilverDatasetWorker>" "$<TARGET_FILE_DIR:SilverAnalyzer>/"
     COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_SOURCE_DIR}/Python" "$<TARGET_FILE_DIR:SilverAnalyzer>/Python")
