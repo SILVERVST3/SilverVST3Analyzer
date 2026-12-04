@@ -8,7 +8,8 @@
 #include <limits>
 #include <vector>
 #include <algorithm>
-class Host final : public juce::Component {
+#include <initializer_list>
+class Host final : public juce::Component, private juce::Timer {
     juce::AudioPluginFormatManager formats;
     std::unique_ptr<juce::AudioPluginInstance> plugin;
     std::unique_ptr<juce::AudioProcessorEditor> editor;
@@ -25,10 +26,60 @@ class Host final : public juce::Component {
     juce::ComboBox parameter, parameterB;
     juce::TextButton interaction{"Interaction Test"};
     juce::TextButton dataset{"Build Dataset"}, conditioned{"Control Dataset"}, dual{"Dual Dataset"};
+    juce::TextButton trainModel{"Train + Export"}, cancelModel{"Cancel Training"}, openModel{"Open Output"};
+    juce::TextEditor pythonPath, modelName, modelCode;
+    juce::File modelOutput;
+    std::unique_ptr<juce::ChildProcess> modelProcess;
     juce::ComboBox signal, rate;
     juce::Slider level;
     juce::Label levelLabel{"levelLabel","Peak dBFS"};
     std::unique_ptr<juce::FileChooser> saveChooser;
+    void finishModel(bool cancelled) {
+        stopTimer();
+        const auto status=juce::JSON::parse(modelOutput.getChildFile("status.json").loadFileAsString());
+        const auto code=modelProcess?modelProcess->getExitCode():1;
+        modelProcess.reset();
+        trainModel.setEnabled(true); cancelModel.setEnabled(false);
+        openModel.setEnabled(modelOutput.isDirectory());
+        const bool complete=!cancelled && code==0 && status.getProperty("status",{}).toString()=="complete"
+            && modelOutput.getChildFile("Plugin/CMakeLists.txt").existsAsFile();
+        juce::String report=cancelled?"Training cancelled. Partial files retained.":
+            complete?"Training and project export complete (source only).":
+            "Training failed or incomplete. Exit code: "+juce::String(code);
+        report+="\n"+modelOutput.getFullPathName();
+        if(complete) report+="\nValidation RMSE: "+status.getProperty("validation_rmse",{}).toString()
+            +"\nValidation ESR: "+status.getProperty("validation_esr",{}).toString();
+        else if(!cancelled) report+="\n"+status.getProperty("error",{}).toString();
+        info.setText(report);
+    }
+    void timerCallback() override {
+        if(!modelProcess) {stopTimer();return;}
+        if(!modelProcess->isRunning()) {finishModel(false);return;}
+        const auto status=juce::JSON::parse(modelOutput.getChildFile("status.json").loadFileAsString());
+        info.setText("Model pipeline: "+status.getProperty("stage","starting").toString()
+                     +"\n"+modelOutput.getFullPathName()+"\nTraining runs in a separate process.");
+    }
+    void startModel(const juce::File& folder) {
+        if(modelProcess || !folder.isDirectory()) return;
+        const auto script=juce::File::getSpecialLocation(juce::File::currentExecutableFile)
+            .getSiblingFile("Python").getChildFile("pipeline.py");
+        if(!script.existsAsFile()) {info.setText("Python/pipeline.py missing beside the executable.");return;}
+        const auto python=pythonPath.getText().trim(), name=modelName.getText().trim(), code=modelCode.getText().trim();
+        if(python.isEmpty()||name.isEmpty()||code.isEmpty()) {info.setText("Enter Python executable, product name and unique four-character plugin code.");return;}
+        modelOutput=folder.getParentDirectory().getNonexistentChildFile("Silver-model","",true);
+        juce::StringArray args;
+        args.add(python); args.add(script.getFullPathName());
+        args.add("--dataset"); args.add(folder.getFullPathName());
+        args.add("--output"); args.add(modelOutput.getFullPathName());
+        args.add("--name"); args.add(name);
+        args.add("--code"); args.add(code);
+        auto process=std::make_unique<juce::ChildProcess>();
+        if(!process->start(args,0)) {info.setText("Could not launch Python. Choose an installed python.exe with NumPy.");return;}
+        modelProcess=std::move(process);
+        trainModel.setEnabled(false); cancelModel.setEnabled(true); openModel.setEnabled(false);
+        info.setText("Starting training pipeline...");
+        startTimer(500);
+    }
     static juce::String parameterId(juce::AudioProcessorParameter& p) {
         if(auto* hosted=dynamic_cast<juce::HostedAudioProcessorParameter*>(&p)) return hosted->getParameterID();
         return {};
@@ -927,6 +978,23 @@ public:
                     }
                 });
         };
+        for(auto* c:std::initializer_list<juce::Component*>{&trainModel,&cancelModel,&openModel,&pythonPath,&modelName,&modelCode}) addAndMakeVisible(c);
+        pythonPath.setText("python"); pythonPath.setTextToShowWhenEmpty("Python executable path",juce::Colours::grey);
+        modelName.setText("Silver Model"); modelName.setTextToShowWhenEmpty("Original product name",juce::Colours::grey);
+        modelCode.setTextToShowWhenEmpty("Unique code e.g. Sm01",juce::Colours::grey);
+        cancelModel.setEnabled(false); openModel.setEnabled(false);
+        trainModel.onClick=[this] {
+            if(modelProcess) return;
+            saveChooser=std::make_unique<juce::FileChooser>("Choose completed Silver dataset folder",juce::File::getSpecialLocation(juce::File::userDocumentsDirectory));
+            saveChooser->launchAsync(juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectDirectories,
+                [safe=juce::Component::SafePointer<Host>(this)](const juce::FileChooser& c) {
+                    if(safe!=nullptr && c.getResult().isDirectory()) safe->startModel(c.getResult());
+                });
+        };
+        cancelModel.onClick=[this] {
+            if(modelProcess && modelProcess->kill()) finishModel(true);
+        };
+        openModel.onClick=[this] {if(modelOutput.isDirectory()) modelOutput.revealToUser();};
         addAndMakeVisible(open); addAndMakeVisible(info);
         info.setMultiLine(true); info.setReadOnly(true);
         open.onClick = [this] {
@@ -938,7 +1006,7 @@ public:
         };
         setSize(1000, 700);
     }
-    ~Host() override { editor.reset(); if (plugin) plugin->releaseResources(); }
+    ~Host() override { stopTimer(); if(modelProcess) modelProcess->kill(); editor.reset(); if (plugin) plugin->releaseResources(); }
     void load(const juce::File& file) {
         editor.reset(); if (plugin) plugin->releaseResources(); plugin.reset(); refreshParameters();
         juce::OwnedArray<juce::PluginDescription> types;
@@ -963,7 +1031,8 @@ public:
         auto second=r.removeFromTop(32); imd.setBounds(second.removeFromLeft(140)); spectral.setBounds(second.removeFromLeft(160)); dynamic.setBounds(second.removeFromLeft(160)); history.setBounds(second.removeFromLeft(160)); r.removeFromTop(4);
         auto third=r.removeFromTop(32); paramExport.setBounds(third.removeFromLeft(170)); parameter.setBounds(third.removeFromLeft(320)); paramSweep.setBounds(third.removeFromLeft(160)); paramBatch.setBounds(third.removeFromLeft(130)); r.removeFromTop(4);
         auto fourth=r.removeFromTop(32); parameterB.setBounds(fourth.removeFromLeft(320)); interaction.setBounds(fourth.removeFromLeft(170)); dataset.setBounds(fourth.removeFromLeft(170)); conditioned.setBounds(fourth.removeFromLeft(170)); r.removeFromTop(4);
-        dual.setBounds(r.removeFromTop(32).removeFromLeft(170)); r.removeFromTop(8);
+        auto fifth=r.removeFromTop(32); dual.setBounds(fifth.removeFromLeft(170)); trainModel.setBounds(fifth.removeFromLeft(170)); cancelModel.setBounds(fifth.removeFromLeft(150)); openModel.setBounds(fifth.removeFromLeft(150)); r.removeFromTop(4);
+        auto sixth=r.removeFromTop(32); pythonPath.setBounds(sixth.removeFromLeft(350)); modelName.setBounds(sixth.removeFromLeft(300)); modelCode.setBounds(sixth.removeFromLeft(200)); r.removeFromTop(8);
         info.setBounds(r.removeFromLeft(r.getWidth()/3)); r.removeFromLeft(8);
         if (editor) editor->setTopLeftPosition(r.getX(), r.getY());
     }
