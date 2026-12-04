@@ -48,6 +48,8 @@ def run(dataset,output,name,code):
         atomic_json(output/"fidelity.json",fidelity)
         status["validation_rmse"]=fidelity["rmse"]
         status["validation_esr"]=fidelity["esr"]
+        status["model_latency_samples"]=fidelity.get("model_latency_samples",0)
+        status["model_kind"]=fidelity.get("model_kind","unknown")
         update("generating")
         create_project(report,output/"Plugin",name,code)
         status["project"]="Plugin"
