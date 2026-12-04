@@ -8,7 +8,7 @@
 #include <stdexcept>
 
 // Fixture format: case count; for each case rate, block size, frame count,
-// input/output channel counts, control count, control values; then input/output rows.
+// input/output channel counts, control count, expected latency, control values; then input/output rows.
 static void require(bool ok,const char* msg) {if(!ok) throw std::runtime_error(msg);}
 static juce::AudioChannelSet channels(int n) {
     return n==1?juce::AudioChannelSet::mono():juce::AudioChannelSet::stereo();
@@ -30,10 +30,10 @@ int main(int argc,char** argv) {
         std::cout<<std::setprecision(10);
         double worst=0;
         for(int k=0;k<cases;++k) {
-            int sr=0,block=0,n=0,ni=0,no=0,nc=0;
-            require(bool(fixture>>sr>>block>>n>>ni>>no>>nc),"Invalid case header");
+            int sr=0,block=0,n=0,ni=0,no=0,nc=0,latency=0;
+            require(bool(fixture>>sr>>block>>n>>ni>>no>>nc>>latency),"Invalid case header");
             require((sr==44100||sr==48000||sr==96000)&&block>=1&&block<=4096&&n>=1&&n<=1000000
-                &&ni>=1&&ni<=2&&no>=1&&no<=2&&nc>=0&&nc<=2,"Unsupported fixture dimensions");
+                &&ni>=1&&ni<=2&&no>=1&&no<=2&&nc>=0&&nc<=2&&latency>=0&&latency<=16,"Unsupported fixture dimensions");
             std::vector<float> positions(nc);
             for(auto& p:positions) require(bool(fixture>>p)&&std::isfinite(p)&&p>=0&&p<=1,"Invalid control value");
             juce::AudioBuffer<float> input(ni,n),expected(no,n);
@@ -50,7 +50,7 @@ int main(int argc,char** argv) {
             require(plugin->setBusesLayout(layout),"Cannot configure trained layout");
             plugin->setNonRealtime(true);
             plugin->prepareToPlay(sr,block);
-            require(plugin->getLatencySamples()==0,"Unexpected latency");
+            require(plugin->getLatencySamples()==latency,"Unexpected latency");
             std::vector<juce::AudioProcessorParameter*> controls;
             for(int c=0;c<nc;++c) {
                 const auto name="Control "+juce::String(c+1);
@@ -106,7 +106,7 @@ int main(int argc,char** argv) {
                 buffer.clear(); midi.clear();
                 for(int c=0;c<ni;++c) buffer.copyFrom(c,0,input,c,start,size);
                 plugin->processBlock(buffer,midi);
-                require(plugin->getLatencySamples()==0,"Latency changed");
+                require(plugin->getLatencySamples()==latency,"Latency changed");
                 for(int c=0;c<no;++c)
                     for(int i=0;i<size;++i) {
                         const double y=buffer.getSample(c,i),ref=expected.getSample(c,start+i);
