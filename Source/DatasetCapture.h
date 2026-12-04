@@ -23,7 +23,8 @@ inline bool writeFloatWav(const juce::File& file,const juce::AudioBuffer<float>&
 
 inline juce::String captureDataset(juce::AudioPluginInstance& source,juce::AudioPluginFormatManager& formats,
                                    const juce::File& parent,int sr,int selected=-1,float position=0,
-                                   const juce::String& folderName="Silver-audio-dataset",bool* success=nullptr) {
+                                   const juce::String& folderName="Silver-audio-dataset",bool* success=nullptr,
+                                   int selectedB=-1,float positionB=0) {
     if(success) *success=false;
     constexpr int block=512;
     const int inputs=source.getTotalNumInputChannels(), outputs=source.getTotalNumOutputChannels();
@@ -44,12 +45,16 @@ inline juce::String captureDataset(juce::AudioPluginInstance& source,juce::Audio
         auto* hosted=dynamic_cast<juce::HostedAudioProcessorParameter*>(p);
         controls.push_back({hosted?hosted->getParameterID():juce::String(),v,i});
     }
-    if(selected>=0) {
-        if(selected>=params.size() || !std::isfinite(position) || position<0 || position>1 || params[selected]->isDiscrete() || params[selected]->isBoolean()) return "Select a continuous control.";
-        auto it=std::find_if(controls.begin(),controls.end(),[&](const Control& c){return c.index==selected;});
-        if(it==controls.end()) return "Selected control is not eligible.";
-        it->value=position;
-    }
+    if(selectedB>=0 && (selected<0 || selectedB==selected)) return "Select distinct continuous controls.";
+    const auto setExpected=[&](int index,float value) {
+        if(index<0) return true;
+        if(index>=params.size() || !std::isfinite(value) || value<0 || value>1 || params[index]->isDiscrete() || params[index]->isBoolean()) return false;
+        auto it=std::find_if(controls.begin(),controls.end(),[&](const Control& c){return c.index==index;});
+        if(it==controls.end() || it->id.isEmpty()) return false;
+        it->value=value;
+        return true;
+    };
+    if(!setExpected(selected,position) || !setExpected(selectedB,positionB)) return "Select eligible continuous controls.";
     const int paramCount=params.size();
     const auto folder=parent.getNonexistentChildFile(folderName,"",true);
     if(folder.createDirectory().failed()) return "Cannot create dataset folder.";
@@ -96,13 +101,16 @@ inline juce::String captureDataset(juce::AudioPluginInstance& source,juce::Audio
         if(!target->setBusesLayout(layout)) return fail("Cannot replicate bus layout.");
         target->setStateInformation(state.getData(),static_cast<int>(state.getSize()));
         target->setNonRealtime(true); target->prepareToPlay(sr,block); target->reset();
-        if(selected>=0) {
-            if(target->getParameters().size()!=paramCount) {target->releaseResources(); return fail("Parameter count changed.");}
-            const auto* hosted=dynamic_cast<juce::HostedAudioProcessorParameter*>(target->getParameters()[selected]);
-            const auto it=std::find_if(controls.begin(),controls.end(),[&](const Control& c){return c.index==selected;});
-            if(!hosted || hosted->getParameterID()!=it->id) {target->releaseResources(); return fail("Control identity changed.");}
-            target->getParameters()[selected]->setValueNotifyingHost(position);
-        }
+        const auto apply=[&](int index,float value) {
+            if(index<0) return true;
+            if(target->getParameters().size()!=paramCount) return false;
+            const auto* hosted=dynamic_cast<juce::HostedAudioProcessorParameter*>(target->getParameters()[index]);
+            const auto it=std::find_if(controls.begin(),controls.end(),[&](const Control& c){return c.index==index;});
+            if(!hosted || it==controls.end() || hosted->getParameterID()!=it->id) return false;
+            target->getParameters()[index]->setValueNotifyingHost(value);
+            return true;
+        };
+        if(!apply(selected,position) || !apply(selectedB,positionB)) {target->releaseResources(); return fail("Control identity changed.");}
         const int latency=target->getLatencySamples();
         bool valid=latency>=0 && latency<=5*sr && verify(*target);
         if(!valid) {target->releaseResources(); return fail("Invalid latency or parameter readback.");}
@@ -203,5 +211,52 @@ inline juce::String captureConditionedDataset(juce::AudioPluginInstance& source,
     }
     if(!manifest("complete")) return "Cannot finalize conditioned manifest.";
     return "Conditioned dataset complete: 5 positions, 30 paired clips.\n"+folder.getFullPathName();
+}
+inline juce::String captureDualDataset(juce::AudioPluginInstance& source,juce::AudioPluginFormatManager& formats,
+                                       const juce::File& parent,int sr,int a,int b) {
+    auto& params=source.getParameters();
+    if(a<0 || b<0 || a==b || a>=params.size() || b>=params.size()) return "Select two distinct controls.";
+    const auto eligible=[](juce::AudioProcessorParameter* p) {
+        return p->isAutomatable() && !p->isMetaParameter() && !p->isDiscrete() && !p->isBoolean()
+            && dynamic_cast<juce::HostedAudioProcessorParameter*>(p)!=nullptr;
+    };
+    if(!eligible(params[a]) || !eligible(params[b])) return "Select two continuous automatable controls.";
+    const auto idA=dynamic_cast<juce::HostedAudioProcessorParameter*>(params[a])->getParameterID();
+    const auto idB=dynamic_cast<juce::HostedAudioProcessorParameter*>(params[b])->getParameterID();
+    if(idA.isEmpty() || idB.isEmpty() || idA==idB) return "Invalid control identities.";
+    juce::PluginDescription desc; source.fillInPluginDescription(desc);
+    const auto folder=parent.getNonexistentChildFile("Silver-dual-dataset","",true);
+    if(folder.createDirectory().failed()) return "Cannot create dual dataset folder.";
+    juce::Array<juce::var> snapshots, controls;
+    for(int index:{a,b}) {
+        auto* item=new juce::DynamicObject();
+        item->setProperty("index",index); item->setProperty("id",index==a?idA:idB);
+        controls.add(juce::var(item));
+    }
+    const auto manifest=[&](const juce::String& status) {
+        auto* root=new juce::DynamicObject();
+        root->setProperty("schema_version",1); root->setProperty("status",status);
+        root->setProperty("plugin_identifier",desc.createIdentifierString());
+        root->setProperty("plugin_version",desc.version); root->setProperty("sample_rate",sr);
+        root->setProperty("controls",juce::var(controls)); root->setProperty("snapshots",juce::var(snapshots));
+        return folder.getChildFile("dual.json").replaceWithText(juce::JSON::toString(juce::var(root)));
+    };
+    if(!manifest("in_progress")) return "Cannot write dual manifest.";
+    const float grid[][2]={{0,0},{0,.5f},{0,1},{.5f,0},{.5f,.5f},{.5f,1},{1,0},{1,.5f},{1,1},
+                           {.25f,.25f},{.25f,.75f},{.75f,.25f},{.75f,.75f}};
+    for(int k=0;k<13;++k) {
+        const auto name="position-"+juce::String(k);
+        bool success=false;
+        const auto report=captureDataset(source,formats,folder,sr,a,grid[k][0],name,&success,b,grid[k][1]);
+        if(!success) {manifest("incomplete"); return "Dual capture stopped:\n"+report;}
+        auto* row=new juce::DynamicObject();
+        juce::Array<juce::var> positions;
+        positions.add(juce::var(double(grid[k][0]))); positions.add(juce::var(double(grid[k][1])));
+        row->setProperty("positions",juce::var(positions)); row->setProperty("folder",name);
+        row->setProperty("split",k<9?"train":"interpolation"); snapshots.add(juce::var(row));
+        if(!manifest("in_progress")) return "Cannot update dual manifest.";
+    }
+    if(!manifest("complete")) return "Cannot finalize dual manifest.";
+    return "Dual dataset complete: 13 configurations, 78 paired clips.\n"+folder.getFullPathName();
 }
 } // namespace silver
