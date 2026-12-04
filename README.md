@@ -29,3 +29,13 @@ Run synthetic tests with `python -m unittest discover -s Python -v`.
 ## Limits
 
 The six short synthetic clips are only a smoke-test dataset, not enough for production modeling. The current models do not implement adjustable parameters, learned recurrent state, sample-rate conversion or exported VST3 inference. The temporal MLP uses fixed feature memory rather than a TCN or LSTM. Reported latency may not equal measured physical latency; aligned targets with lookahead may be noncausal. The GUI still runs measurements synchronously and plugin isolation/IPC is pending. No real plugin compatibility or fidelity guarantee is implied by compilation or synthetic tests.
+
+## Conditioned control model
+
+Select one continuous automatable parameter and click **Control Dataset**. The host renders five positions (0, 25, 50, 75, 100%) in fresh measurement instances, keeping other eligible controls at their snapshot values. Every position has six matched synthetic clips. Use the new dataset folder:
+
+```powershell
+python Python/conditioned.py "C:\path\Silver-conditioned-dataset" --output conditioned-model.json
+```
+
+Training uses clips 0–3 at positions 0, 50 and 100%; clips 4–5 at all five positions are scored, with 25 and 75% reserved for interpolation. The other four clips at interpolation positions are not used. The model appends a single centered normalized control value (2*position-1) to temporal features. Training subsamples up to 8192 scored-region frames per clip. Inference state must persist across blocks. Only fixed positions have been characterized; changes during playback are not validated. Hidden plugin state, real audio fidelity and sample rate generalization remain unverified.
