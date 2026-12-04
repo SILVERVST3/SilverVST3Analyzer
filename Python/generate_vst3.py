@@ -76,7 +76,7 @@ public:
     }
     void prepareToPlay(double sr,int) override {
         model.reset();
-        setLatencySamples(0);
+        setLatencySamples(Model::supportsSampleRate(sr)?Model::latencySamples:0);
         active.store(Model::supportsSampleRate(sr),std::memory_order_relaxed);
     }
     void releaseResources() override {active.store(false,std::memory_order_relaxed);}
@@ -201,7 +201,7 @@ cmake --build build --config Release --target SilverGenerated_VST3
 Trained rate: {report["sample_rate"]} Hz. Other rates pass dry audio (unmatched outputs are cleared).
 Exact trained input/output layout only. Controls are normalized and generic, in training order;
 dynamic automation has not been characterized. No Python or reference VST3 needed at runtime.
-Output is latency-aligned; no additional latency is reported. Tail length is not characterized.
+The model reports its explicit causal latency at the trained rate; at other rates dry bypass has zero latency. Tail length is not characterized.
 Review JUCE licensing and your authorization to model/distribute the reference behavior.
 Choose a distinct product name and plugin code for each different generated plugin.
 """}
@@ -218,7 +218,7 @@ def main():
     p.add_argument("--output",type=Path,required=True)
     p.add_argument("--name",required=True)
     p.add_argument("--code",required=True)
-    p.add_argument("--kind",choices=("fir","mlp","temporal_mlp","conditioned_temporal_mlp"))
+    p.add_argument("--kind",choices=("fir","delayed_fir","mlp","temporal_mlp","conditioned_temporal_mlp"))
     a=p.parse_args()
     create_project(json.loads(a.report.read_text(encoding="utf-8")),a.output,a.name,a.code,a.kind)
 
