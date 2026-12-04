@@ -28,18 +28,94 @@ class Host final : public juce::Component, private juce::Timer {
     juce::TextButton dataset{"Build Dataset"}, conditioned{"Control Dataset"}, dual{"Dual Dataset"};
     juce::TextButton trainModel{"Train + Export"}, cancelModel{"Cancel Training"}, openModel{"Open Output"};
     juce::TextEditor pythonPath, modelName, modelCode;
-    juce::File modelOutput;
+    juce::File modelOutput, captureJob, captureDatasetFolder;
+    std::unique_ptr<juce::ChildProcess> captureProcess;
+    juce::TextButton cancelCapture{"Cancel Capture"};
+    double captureStarted=0, captureLimit=0;
     std::unique_ptr<juce::ChildProcess> modelProcess;
     juce::ComboBox signal, rate;
     juce::Slider level;
     juce::Label levelLabel{"levelLabel","Peak dBFS"};
     std::unique_ptr<juce::FileChooser> saveChooser;
+    void setJobBusy(bool busy) {
+        for(auto* c:std::initializer_list<juce::Component*>{&open,&run,&sweep,&imd,&spectral,&dynamic,&history,&paramExport,&paramSweep,&paramBatch,&interaction,&dataset,&conditioned,&dual,&trainModel,&parameter,&parameterB,&rate})
+            c->setEnabled(!busy);
+        if(editor) editor->setEnabled(!busy);
+    }
+    void finishCapture(const juce::String& reason={}) {
+        stopTimer();
+        const auto exitCode=captureProcess?captureProcess->getExitCode():1;
+        captureProcess.reset();
+        const auto result=juce::JSON::parse(captureJob.getChildFile("result.json").loadFileAsString());
+        const bool ok=reason.isEmpty() && exitCode==0 && result.getProperty("status",{}).toString()=="complete"
+            && captureDatasetFolder.isDirectory();
+        const bool removed=captureJob.getChildFile("state.bin").deleteFile();
+        cancelCapture.setEnabled(false); setJobBusy(false);
+        juce::String message=ok?"Dataset capture complete. Select this folder with Train + Export.":
+            reason.isNotEmpty()?reason:"Capture worker failed or exited unexpectedly (code "+juce::String(exitCode)+").";
+        message+="\n"+(ok?captureDatasetFolder:captureJob).getFullPathName();
+        message+="\n"+result.getProperty("message",{}).toString();
+        if(!removed) message+="\nWarning: temporary state.bin could not be removed; remove it manually.";
+        if(!ok) {
+            auto* status=new juce::DynamicObject();
+            status->setProperty("status","incomplete");
+            status->setProperty("message",message);
+            captureJob.getChildFile("result.json").replaceWithText(juce::JSON::toString(juce::var(status)));
+        }
+        info.setText(message);
+    }
+    void stopCapture(const juce::String& reason) {
+        if(captureProcess && captureProcess->kill() && captureProcess->waitForProcessToFinish(2000))
+            finishCapture(reason);
+        else info.setText("Worker termination failed; retry Cancel Capture.");
+    }
+    void startCapture(const juce::File& parent,int a=-1,int b=-1) {
+        if(captureProcess || modelProcess || !plugin || !parent.isDirectory()) return;
+        const auto layout=plugin->getBusesLayout();
+        const int ni=plugin->getTotalNumInputChannels(),no=plugin->getTotalNumOutputChannels();
+        if(layout.inputBuses.size()!=1||layout.outputBuses.size()!=1||ni<1||ni>2||no<1||no>2) {
+            info.setText("Beta dataset capture supports a single mono/stereo input and output bus.");return;
+        }
+        if((a>=plugin->getParameters().size())||(b>=plugin->getParameters().size())||(b>=0&&(a<0||a==b))) {
+            info.setText("Invalid parameter selection.");return;
+        }
+        const auto worker=juce::File::getSpecialLocation(juce::File::currentExecutableFile).getSiblingFile("SilverDatasetWorker.exe");
+        if(!worker.existsAsFile()) {info.setText("SilverDatasetWorker.exe missing beside the Analyzer.");return;}
+        juce::MemoryBlock state;plugin->getStateInformation(state);
+        if(state.getSize()==0||state.getSize()>64*1024*1024) {info.setText("Cannot capture restorable plugin state.");return;}
+        juce::PluginDescription desc;plugin->fillInPluginDescription(desc);
+        captureJob=parent.getNonexistentChildFile("Silver-capture","",true);
+        if(captureJob.createDirectory().failed()) {info.setText("Cannot create capture job.");return;}
+        captureDatasetFolder=captureJob.getChildFile(b>=0?"Silver-dual-dataset":a>=0?"Silver-conditioned-dataset":"Silver-audio-dataset");
+        auto* job=new juce::DynamicObject();
+        job->setProperty("schema_version",1);job->setProperty("sample_rate",rate.getSelectedId()==2?44100:rate.getSelectedId()==3?96000:48000);
+        job->setProperty("inputs",ni);job->setProperty("outputs",no);job->setProperty("a",a);job->setProperty("b",b);
+        juce::Array<juce::var> params;
+        for(auto* p:plugin->getParameters()) {
+            auto* row=new juce::DynamicObject();
+            row->setProperty("id",parameterId(*p));row->setProperty("normalized",double(p->getValue()));
+            params.add(juce::var(row));
+        }
+        job->setProperty("parameters",juce::var(params));
+        if(!captureJob.getChildFile("job.json").replaceWithText(juce::JSON::toString(juce::var(job)))
+           || !desc.createXml()->writeTo(captureJob.getChildFile("plugin.xml"))
+           || !captureJob.getChildFile("state.bin").replaceWithData(state.getData(),state.getSize())) {
+            captureJob.getChildFile("state.bin").deleteFile();info.setText("Cannot write capture job.");return;
+        }
+        juce::StringArray args;args.add(worker.getFullPathName());args.add(captureJob.getFullPathName());
+        auto process=std::make_unique<juce::ChildProcess>();
+        if(!process->start(args,0)) {captureJob.getChildFile("state.bin").deleteFile();info.setText("Cannot start capture worker.");return;}
+        captureProcess=std::move(process);captureStarted=juce::Time::getMillisecondCounterHiRes();
+        captureLimit=(b>=0?30.0:a>=0?20.0:10.0)*60.0*1000.0;
+        setJobBusy(true);cancelCapture.setEnabled(true);
+        info.setText("Isolated dataset capture started.");startTimer(500);
+    }
     void finishModel(bool cancelled) {
         stopTimer();
         const auto status=juce::JSON::parse(modelOutput.getChildFile("status.json").loadFileAsString());
         const auto code=modelProcess?modelProcess->getExitCode():1;
         modelProcess.reset();
-        trainModel.setEnabled(true); cancelModel.setEnabled(false);
+        setJobBusy(false); cancelModel.setEnabled(false);
         openModel.setEnabled(modelOutput.isDirectory());
         const bool complete=!cancelled && code==0 && status.getProperty("status",{}).toString()=="complete"
             && modelOutput.getChildFile("Plugin/CMakeLists.txt").existsAsFile();
@@ -53,6 +129,13 @@ class Host final : public juce::Component, private juce::Timer {
         info.setText(report);
     }
     void timerCallback() override {
+        if(captureProcess) {
+            if(!captureProcess->isRunning()) {finishCapture();return;}
+            const double elapsed=juce::Time::getMillisecondCounterHiRes()-captureStarted;
+            if(elapsed>=captureLimit) {stopCapture("Capture worker exceeded the job timeout.");return;}
+            info.setText("Isolated dataset capture running: "+juce::String(elapsed/1000,1)+" s\n"+captureJob.getFullPathName());
+            return;
+        }
         if(!modelProcess) {stopTimer();return;}
         if(!modelProcess->isRunning()) {finishModel(false);return;}
         const auto status=juce::JSON::parse(modelOutput.getChildFile("status.json").loadFileAsString());
@@ -60,7 +143,7 @@ class Host final : public juce::Component, private juce::Timer {
                      +"\n"+modelOutput.getFullPathName()+"\nTraining runs in a separate process.");
     }
     void startModel(const juce::File& folder) {
-        if(modelProcess || !folder.isDirectory()) return;
+        if(modelProcess || captureProcess || !folder.isDirectory()) return;
         const auto script=juce::File::getSpecialLocation(juce::File::currentExecutableFile)
             .getSiblingFile("Python").getChildFile("pipeline.py");
         if(!script.existsAsFile()) {info.setText("Python/pipeline.py missing beside the executable.");return;}
@@ -76,7 +159,7 @@ class Host final : public juce::Component, private juce::Timer {
         auto process=std::make_unique<juce::ChildProcess>();
         if(!process->start(args,0)) {info.setText("Could not launch Python. Choose an installed python.exe with NumPy.");return;}
         modelProcess=std::move(process);
-        trainModel.setEnabled(false); cancelModel.setEnabled(true); openModel.setEnabled(false);
+        setJobBusy(true); cancelModel.setEnabled(true); openModel.setEnabled(false);
         info.setText("Starting training pipeline...");
         startTimer(500);
     }
@@ -949,8 +1032,7 @@ public:
             saveChooser->launchAsync(juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectDirectories,
                 [safe=juce::Component::SafePointer<Host>(this)](const juce::FileChooser& c) {
                     if(safe!=nullptr && safe->plugin && c.getResult().isDirectory()) {
-                        const int sr=safe->rate.getSelectedId()==2?44100:safe->rate.getSelectedId()==3?96000:48000;
-                        safe->info.setText(silver::captureDataset(*safe->plugin,safe->formats,c.getResult(),sr));
+                        safe->startCapture(c.getResult());
                     }
                 });
         };
@@ -961,8 +1043,7 @@ public:
             saveChooser->launchAsync(juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectDirectories,
                 [safe=juce::Component::SafePointer<Host>(this),selected](const juce::FileChooser& c) {
                     if(safe!=nullptr && safe->plugin && c.getResult().isDirectory()) {
-                        const int sr=safe->rate.getSelectedId()==2?44100:safe->rate.getSelectedId()==3?96000:48000;
-                        safe->info.setText(silver::captureConditionedDataset(*safe->plugin,safe->formats,c.getResult(),sr,selected));
+                        safe->startCapture(c.getResult(),selected);
                     }
                 });
         };
@@ -973,16 +1054,17 @@ public:
             saveChooser->launchAsync(juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectDirectories,
                 [safe=juce::Component::SafePointer<Host>(this),a,b](const juce::FileChooser& c) {
                     if(safe!=nullptr && safe->plugin && c.getResult().isDirectory()) {
-                        const int sr=safe->rate.getSelectedId()==2?44100:safe->rate.getSelectedId()==3?96000:48000;
-                        safe->info.setText(silver::captureDualDataset(*safe->plugin,safe->formats,c.getResult(),sr,a,b));
+                        safe->startCapture(c.getResult(),a,b);
                     }
                 });
         };
-        for(auto* c:std::initializer_list<juce::Component*>{&trainModel,&cancelModel,&openModel,&pythonPath,&modelName,&modelCode}) addAndMakeVisible(c);
-        pythonPath.setText("python"); pythonPath.setTextToShowWhenEmpty("Python executable path",juce::Colours::grey);
+        for(auto* c:std::initializer_list<juce::Component*>{&trainModel,&cancelModel,&openModel,&pythonPath,&modelName,&modelCode,&cancelCapture}) addAndMakeVisible(c);
+        const auto localPython=juce::File::getSpecialLocation(juce::File::currentExecutableFile).getSiblingFile(".venv").getChildFile("Scripts/python.exe");
+        pythonPath.setText(localPython.existsAsFile()?localPython.getFullPathName():"python"); pythonPath.setTextToShowWhenEmpty("Python executable path",juce::Colours::grey);
         modelName.setText("Silver Model"); modelName.setTextToShowWhenEmpty("Original product name",juce::Colours::grey);
         modelCode.setTextToShowWhenEmpty("Unique code e.g. Sm01",juce::Colours::grey);
-        cancelModel.setEnabled(false); openModel.setEnabled(false);
+        cancelModel.setEnabled(false); openModel.setEnabled(false); cancelCapture.setEnabled(false);
+        cancelCapture.onClick=[this] {stopCapture("Capture cancelled. Partial files retained.");};
         trainModel.onClick=[this] {
             if(modelProcess) return;
             saveChooser=std::make_unique<juce::FileChooser>("Choose completed Silver dataset folder",juce::File::getSpecialLocation(juce::File::userDocumentsDirectory));
@@ -1006,7 +1088,7 @@ public:
         };
         setSize(1000, 700);
     }
-    ~Host() override { stopTimer(); if(modelProcess) modelProcess->kill(); editor.reset(); if (plugin) plugin->releaseResources(); }
+    ~Host() override { stopTimer(); if(captureProcess && captureProcess->kill() && captureProcess->waitForProcessToFinish(2000)) captureJob.getChildFile("state.bin").deleteFile(); if(modelProcess) modelProcess->kill(); editor.reset(); if (plugin) plugin->releaseResources(); }
     void load(const juce::File& file) {
         editor.reset(); if (plugin) plugin->releaseResources(); plugin.reset(); refreshParameters();
         juce::OwnedArray<juce::PluginDescription> types;
@@ -1031,7 +1113,7 @@ public:
         auto second=r.removeFromTop(32); imd.setBounds(second.removeFromLeft(140)); spectral.setBounds(second.removeFromLeft(160)); dynamic.setBounds(second.removeFromLeft(160)); history.setBounds(second.removeFromLeft(160)); r.removeFromTop(4);
         auto third=r.removeFromTop(32); paramExport.setBounds(third.removeFromLeft(170)); parameter.setBounds(third.removeFromLeft(320)); paramSweep.setBounds(third.removeFromLeft(160)); paramBatch.setBounds(third.removeFromLeft(130)); r.removeFromTop(4);
         auto fourth=r.removeFromTop(32); parameterB.setBounds(fourth.removeFromLeft(320)); interaction.setBounds(fourth.removeFromLeft(170)); dataset.setBounds(fourth.removeFromLeft(170)); conditioned.setBounds(fourth.removeFromLeft(170)); r.removeFromTop(4);
-        auto fifth=r.removeFromTop(32); dual.setBounds(fifth.removeFromLeft(170)); trainModel.setBounds(fifth.removeFromLeft(170)); cancelModel.setBounds(fifth.removeFromLeft(150)); openModel.setBounds(fifth.removeFromLeft(150)); r.removeFromTop(4);
+        auto fifth=r.removeFromTop(32); dual.setBounds(fifth.removeFromLeft(170)); trainModel.setBounds(fifth.removeFromLeft(170)); cancelModel.setBounds(fifth.removeFromLeft(150)); openModel.setBounds(fifth.removeFromLeft(150)); cancelCapture.setBounds(fifth.removeFromLeft(150)); r.removeFromTop(4);
         auto sixth=r.removeFromTop(32); pythonPath.setBounds(sixth.removeFromLeft(350)); modelName.setBounds(sixth.removeFromLeft(300)); modelCode.setBounds(sixth.removeFromLeft(200)); r.removeFromTop(8);
         info.setBounds(r.removeFromLeft(r.getWidth()/3)); r.removeFromLeft(8);
         if (editor) editor->setTopLeftPosition(r.getX(), r.getY());
@@ -1040,15 +1122,15 @@ public:
 class App final : public juce::JUCEApplication {
     class Window final : public juce::DocumentWindow {
     public:
-        Window() : DocumentWindow("Silver VST3 Analyzer", juce::Colour(0xff202630), allButtons) {
-            setUsingNativeTitleBar(true); setContentOwned(new Host(), true); setResizable(true,true); centreWithSize(1000,700); setVisible(true);
+        Window() : DocumentWindow("Silver VST3 Analyzer - Beta 1", juce::Colour(0xff202630), allButtons) {
+            setUsingNativeTitleBar(true); setContentOwned(new Host(), true); setResizable(true,true); setResizeLimits(950,650,3000,2000); centreWithSize(1000,700); setVisible(true);
         }
         void closeButtonPressed() override { juce::JUCEApplication::getInstance()->systemRequestedQuit(); }
     };
     std::unique_ptr<Window> window;
 public:
     const juce::String getApplicationName() override { return "Silver VST3 Analyzer"; }
-    const juce::String getApplicationVersion() override { return "0.1.0"; }
+    const juce::String getApplicationVersion() override { return "0.2.0-beta.1"; }
     void initialise(const juce::String&) override { window = std::make_unique<Window>(); }
     void shutdown() override { window.reset(); }
 };
