@@ -40,6 +40,10 @@ class TestBatchMap(unittest.TestCase):
         self.capture["baseline_normalized"]=[.75,0]
         self.write()
         with self.assertRaises(ValueError): aggregate(self.folder)
+    def test_meter_variation_allowed(self):
+        self.capture["baseline_normalized"]=[.5,.75]
+        self.write()
+        self.assertTrue(aggregate(self.folder)["complete"])
     def test_wrong_version(self):
         self.capture["plugin_version"]="2"
         self.write()
