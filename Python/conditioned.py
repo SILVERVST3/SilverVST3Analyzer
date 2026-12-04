@@ -8,19 +8,25 @@ from temporal import TemporalFeatures, DEFAULT_LAGS, DEFAULT_TIMES_MS
 from neural_engine import mlp_train, predict
 
 def augment(features, position):
-    if not np.isfinite(position) or not 0<=position<=1:
-        raise ValueError("Position must be in [0,1]")
-    return np.column_stack((features,np.full(len(features),2*position-1,dtype=np.float32)))
+    p=np.atleast_1d(np.asarray(position,dtype=np.float32))
+    if p.ndim!=1 or len(p) not in (1,2) or not np.isfinite(p).all() or np.any((p<0)|(p>1)):
+        raise ValueError("Expected one or two normalized positions in [0,1]")
+    return np.column_stack((features,np.broadcast_to(2*p-1,(len(features),len(p)))))
 
 class ConditionedPredictor:
     def __init__(self,model):
         if model["kind"]!="conditioned_temporal_mlp":
             raise ValueError("Unsupported model")
         self.network=model["network"]
+        self.control_count=model.get("control_count",1)
         self.features=TemporalFeatures(model["sample_rate"],model["input_channels"],model["lags"],model["times_ms"])
     def reset(self):
         self.features.reset()
     def process(self,x,position):
+        if np.atleast_1d(position).shape!=(self.control_count,):
+            raise ValueError("Control count mismatch")
+        # Validate before advancing state.
+        augment(np.empty((0,0)),position)
         f=self.features.process(x)
         enriched=augment(f,position)
         if not len(f):
@@ -31,14 +37,16 @@ def train(clips,sr,hidden=48,steps=1200,seed=42,max_per_clip=8192):
     if not clips or max_per_clip<1: raise ValueError("Missing training clips")
     rng=np.random.default_rng(seed)
     enriched=[]
+    control_count=len(np.atleast_1d(clips[0][0]))
     for position,x,y,warm in clips:
+        if np.atleast_1d(position).shape!=(control_count,): raise ValueError("Control count mismatch")
         if len(x)!=len(y) or not 0<=warm<len(x): raise ValueError("Invalid training clip")
         f=TemporalFeatures(sr,x.shape[1]).process(x)
         idx=rng.choice(np.arange(warm,len(x)),min(max_per_clip,len(x)-warm),replace=False)
         enriched.append((augment(f[idx],position),y[idx],0))
     network=mlp_train(enriched,hidden=hidden,steps=steps,seed=seed)
     return {"kind":"conditioned_temporal_mlp","sample_rate":sr,"input_channels":clips[0][1].shape[1],
-            "lags":list(DEFAULT_LAGS),"times_ms":list(DEFAULT_TIMES_MS),"conditioning":"2*position-1",
+            "lags":list(DEFAULT_LAGS),"times_ms":list(DEFAULT_TIMES_MS),"conditioning":"2*position-1","control_count":control_count,
             "network":network}
 
 def score(model,clips):
