@@ -20,7 +20,7 @@ class Host final : public juce::Component {
     juce::TextButton spectral{"Frequency Sweep"};
     juce::TextButton dynamic{"Dynamic Step"};
     juce::TextButton history{"Dynamic Probe"};
-    juce::TextButton paramExport{"Export Parameters"}, paramSweep{"Parameter Sweep"};
+    juce::TextButton paramExport{"Export Parameters"}, paramSweep{"Parameter Sweep"}, paramBatch{"Map All"};
     juce::ComboBox parameter;
     juce::ComboBox signal, rate;
     juce::Slider level;
@@ -38,8 +38,8 @@ class Host final : public juce::Component {
             if(params[i]->isAutomatable() && !params[i]->isMetaParameter())
                 parameter.addItem(juce::String(i)+": "+params[i]->getName(128),i+1);
     }
-    void exportParameters(const juce::File& file) {
-        if(!plugin) return;
+    bool exportParameters(const juce::File& file) {
+        if(!plugin) return false;
         juce::Array<juce::var> rows;
         auto& params=plugin->getParameters();
         for(int i=0;i<params.size();++i) {
@@ -69,14 +69,15 @@ class Host final : public juce::Component {
         root->setProperty("parameters",juce::var(rows));
         const bool ok=file.replaceWithText(juce::JSON::toString(juce::var(root)));
         info.setText(juce::String(ok?"Parameter inventory saved: ":"Cannot write inventory: ")+file.getFullPathName());
+        return ok;
     }
-    void captureParameter(const juce::File& file, int index) {
-        if(!plugin || index<0 || index>=plugin->getParameters().size()) return;
+    bool captureParameter(const juce::File& file, int index) {
+        if(!plugin || index<0 || index>=plugin->getParameters().size()) return false;
         auto* p=plugin->getParameters()[index];
-        if(!p->isAutomatable() || p->isMetaParameter()) {info.setText("Select an automatable non-meta parameter."); return;}
+        if(!p->isAutomatable() || p->isMetaParameter()) {info.setText("Select an automatable non-meta parameter."); return false;}
         const auto id=parameterId(*p);
         const float original=p->getValue();
-        if(!std::isfinite(original)) {info.setText("Invalid initial parameter value."); return;}
+        if(!std::isfinite(original)) {info.setText("Invalid initial parameter value."); return false;}
         const int steps=p->getNumSteps();
         const bool discrete=p->isDiscrete() || p->isBoolean();
         std::vector<float> values;
@@ -95,9 +96,21 @@ class Host final : public juce::Component {
         const int sr=rate.getSelectedId()==2 ? 44100 : rate.getSelectedId()==3 ? 96000 : 48000;
         constexpr int block=512;
         const int inputs=plugin->getTotalNumInputChannels(), outputs=plugin->getTotalNumOutputChannels();
-        if(inputs<1 || inputs>2 || outputs<1 || outputs>2) {info.setText("Parameter sweep supports mono/stereo effects only."); return;}
+        if(inputs<1 || inputs>2 || outputs<1 || outputs>2) {info.setText("Parameter sweep supports mono/stereo effects only."); return false;}
         juce::MemoryBlock state; plugin->getStateInformation(state);
-        if(state.getSize()==0) {info.setText("Parameter sweep requires a restorable plugin state."); return;}
+        if(state.getSize()==0) {info.setText("Parameter sweep requires a restorable plugin state."); return false;}
+        std::vector<float> baseline;
+        for(auto* control:plugin->getParameters()) {
+            if(!std::isfinite(control->getValue())) {info.setText("Invalid baseline value."); return false;}
+            baseline.push_back(control->getValue());
+        }
+        const auto matchesBaseline=[&] {
+            auto& controls=plugin->getParameters();
+            if(static_cast<size_t>(controls.size())!=baseline.size()) return false;
+            for(int i=0;i<controls.size();++i)
+                if(!std::isfinite(controls[i]->getValue()) || std::abs(controls[i]->getValue()-baseline[static_cast<size_t>(i)])>1e-4f) return false;
+            return true;
+        };
         const bool previousOffline=plugin->isNonRealtime();
         const double previousRate=plugin->getSampleRate();
         const int previousBlock=plugin->getBlockSize();
@@ -121,6 +134,7 @@ class Host final : public juce::Component {
                     plugin->releaseResources();
                     plugin->setStateInformation(state.getData(),static_cast<int>(state.getSize()));
                     plugin->setNonRealtime(true); plugin->prepareToPlay(sr,block); plugin->reset();
+                    if(!matchesBaseline()) {valid=false; break;}
                     auto& params=plugin->getParameters();
                     if(index>=params.size() || parameterId(*params[index])!=id) {valid=false; break;}
                     auto* current=params[index];
@@ -174,7 +188,8 @@ class Host final : public juce::Component {
             }
         }
         restore();
-        if(!valid) {info.setText("Parameter sweep aborted: invalid samples, latency or layout changed."); return;}
+        if(!matchesBaseline()) {info.setText("Parameter state readback failed after restoration."); return false;}
+        if(!valid) {info.setText("Parameter sweep aborted: invalid samples, latency or layout changed."); return false;}
         auto* root=new juce::DynamicObject();
         root->setProperty("schema_version",1);
         root->setProperty("plugin",plugin->getName());
@@ -185,9 +200,57 @@ class Host final : public juce::Component {
         root->setProperty("parameter_id",id);
         root->setProperty("original_normalized",double(original));
         root->setProperty("sample_rate",sr);
+        juce::Array<juce::var> baselineValues;
+        for(float v:baseline) baselineValues.add(juce::var(double(v)));
+        root->setProperty("baseline_normalized",juce::var(baselineValues));
         root->setProperty("rows",juce::var(rows));
         const bool ok=file.replaceWithText(juce::JSON::toString(juce::var(root)));
         info.setText(juce::String(ok?"Parameter sweep saved: ":"Cannot write parameter sweep: ")+file.getFullPathName());
+        return ok;
+    }
+    void captureAllParameters(const juce::File& parent) {
+        if(!plugin || !parent.isDirectory()) return;
+        std::vector<int> indices;
+        auto& params=plugin->getParameters();
+        for(int i=0;i<params.size();++i)
+            if(params[i]->isAutomatable() && !params[i]->isMetaParameter()) indices.push_back(i);
+        if(indices.empty()) {info.setText("No eligible parameters."); return;}
+        // Separate directory for every run; never overwrite another capture.
+        const auto folder=parent.getNonexistentChildFile("Silver-parameter-map","",true);
+        if(folder.createDirectory().failed()) {info.setText("Cannot create batch folder."); return;}
+        if(!exportParameters(folder.getChildFile("parameters.json"))) return;
+        juce::Array<juce::var> planned, completed;
+        for(int index:indices) planned.add(juce::var(index));
+        juce::PluginDescription desc; plugin->fillInPluginDescription(desc);
+        const int sr=rate.getSelectedId()==2 ? 44100 : rate.getSelectedId()==3 ? 96000 : 48000;
+        const auto manifest=[&](const juce::String& status, int failedIndex) {
+            auto* root=new juce::DynamicObject();
+            root->setProperty("schema_version",1);
+            root->setProperty("plugin_identifier",desc.createIdentifierString());
+            root->setProperty("plugin_version",desc.version);
+            root->setProperty("sample_rate",sr);
+            root->setProperty("status",status);
+            root->setProperty("planned_indices",juce::var(planned));
+            root->setProperty("completed",juce::var(completed));
+            root->setProperty("failed_index",failedIndex);
+            return folder.getChildFile("manifest.json").replaceWithText(juce::JSON::toString(juce::var(root)));
+        };
+        if(!manifest("in_progress",-1)) {info.setText("Cannot write batch manifest."); return;}
+        for(int index:indices) {
+            const auto name=juce::String("parameter-")+juce::String(index)+".json";
+            if(!captureParameter(folder.getChildFile(name),index)) {
+                const auto detail=info.getText();
+                const bool recorded=manifest("incomplete",index);
+                info.setText("Batch stopped at parameter "+juce::String(index)+": "+detail+"\n"+folder.getFullPathName()+(recorded?"":"\nManifest update failed."));
+                return;
+            }
+            auto* item=new juce::DynamicObject();
+            item->setProperty("index",index); item->setProperty("file",name);
+            completed.add(juce::var(item));
+            if(!manifest("in_progress",-1)) {info.setText("Batch stopped: manifest update failed."); return;}
+        }
+        if(!manifest("complete",-1)) {info.setText("Captures saved, final manifest update failed."); return;}
+        info.setText("Parameter batch completed: "+juce::String(static_cast<int>(indices.size()))+" controls.\n"+folder.getFullPathName());
     }
     void captureHistory(const juce::File& file) {
         if (!plugin) return;
@@ -628,7 +691,7 @@ class Host final : public juce::Component {
 public:
     Host() {
         formats.addDefaultFormats();
-        addAndMakeVisible(run); addAndMakeVisible(sweep); addAndMakeVisible(imd); addAndMakeVisible(spectral); addAndMakeVisible(dynamic); addAndMakeVisible(history); addAndMakeVisible(paramExport); addAndMakeVisible(paramSweep); addAndMakeVisible(parameter); addAndMakeVisible(signal);
+        addAndMakeVisible(run); addAndMakeVisible(sweep); addAndMakeVisible(imd); addAndMakeVisible(spectral); addAndMakeVisible(dynamic); addAndMakeVisible(history); addAndMakeVisible(paramExport); addAndMakeVisible(paramSweep); addAndMakeVisible(paramBatch); addAndMakeVisible(parameter); addAndMakeVisible(signal);
         parameter.setTextWhenNothingSelected("Select parameter"); addAndMakeVisible(rate);
         addAndMakeVisible(level); addAndMakeVisible(levelLabel);
         level.setRange(-60.0,0.0,0.1); level.setValue(-12.0); level.setSliderStyle(juce::Slider::LinearHorizontal); level.setTextBoxStyle(juce::Slider::TextBoxRight,false,65,24);
@@ -683,6 +746,12 @@ public:
             saveChooser->launchAsync(juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles | juce::FileBrowserComponent::warnAboutOverwriting,
                 [safe=juce::Component::SafePointer<Host>(this),index](const juce::FileChooser& c){if(safe!=nullptr && c.getResult()!=juce::File{}) safe->captureParameter(c.getResult().withFileExtension("json"),index);});
         };
+        paramBatch.onClick=[this] {
+            if(!plugin) {info.setText("Load a VST3 first"); return;}
+            saveChooser=std::make_unique<juce::FileChooser>("Choose parent folder for parameter batch",juce::File::getSpecialLocation(juce::File::userDocumentsDirectory));
+            saveChooser->launchAsync(juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectDirectories,
+                [safe=juce::Component::SafePointer<Host>(this)](const juce::FileChooser& c){if(safe!=nullptr && c.getResult().isDirectory()) safe->captureAllParameters(c.getResult());});
+        };
         addAndMakeVisible(open); addAndMakeVisible(info);
         info.setMultiLine(true); info.setReadOnly(true);
         open.onClick = [this] {
@@ -717,7 +786,7 @@ public:
         auto toolbar=r.removeFromTop(32);
         signal.setBounds(toolbar.removeFromLeft(160)); rate.setBounds(toolbar.removeFromLeft(120)); run.setBounds(toolbar.removeFromLeft(160)); levelLabel.setBounds(toolbar.removeFromLeft(85)); level.setBounds(toolbar.removeFromLeft(220)); sweep.setBounds(toolbar.removeFromLeft(140)); r.removeFromTop(4);
         auto second=r.removeFromTop(32); imd.setBounds(second.removeFromLeft(140)); spectral.setBounds(second.removeFromLeft(160)); dynamic.setBounds(second.removeFromLeft(160)); history.setBounds(second.removeFromLeft(160)); r.removeFromTop(4);
-        auto third=r.removeFromTop(32); paramExport.setBounds(third.removeFromLeft(170)); parameter.setBounds(third.removeFromLeft(320)); paramSweep.setBounds(third.removeFromLeft(160)); r.removeFromTop(8);
+        auto third=r.removeFromTop(32); paramExport.setBounds(third.removeFromLeft(170)); parameter.setBounds(third.removeFromLeft(320)); paramSweep.setBounds(third.removeFromLeft(160)); paramBatch.setBounds(third.removeFromLeft(130)); r.removeFromTop(8);
         info.setBounds(r.removeFromLeft(r.getWidth()/3)); r.removeFromLeft(8);
         if (editor) editor->setTopLeftPosition(r.getX(), r.getY());
     }
