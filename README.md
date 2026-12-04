@@ -58,3 +58,17 @@ python Python/export_cpp.py dual-model.json --output Model.h
 ```
 
 For fixed-snapshot reports the default is the best validation candidate; use `--kind fir`, `--kind mlp` or `--kind temporal_mlp` to override. The header uses standard C++17 only and embeds weights as constants. Instantiate `silver_generated::Model` once per stream, call `reset()` at stream start and `process(input, controls)` per sample. Array dimensions and trained sample rate are available as static constants. Do not run at a different sample rate without a separately validated resampling path. Conditioned models take normalized control values in training order. The exported model has no Python dependency, no allocation per sample, and retains causal history between calls. It is not yet a JUCE plugin or an independently validated real-time product. C++ parity tests compile generated headers using g++/clang++ on the analysis runner.
+
+## Generate a standalone VST3 project
+
+From the repository root, after training:
+
+```powershell
+python Python/generate_vst3.py dual-model.json --output SilverGeneratedPlugin --name "Silver Model" --code Sm01
+cmake -S SilverGeneratedPlugin -B SilverGeneratedPlugin/build -A x64
+cmake --build SilverGeneratedPlugin/build --config Release --target SilverGenerated_VST3
+```
+
+Use a new destination directory and a distinct four-character plugin code for each product. The generated folder includes a GitHub Actions workflow; publish the folder contents (including its hidden .github directory) to a separate repository to build there. The VST3 uses native C++ inference, generic normalized controls (0–2), a basic editor and saved control state. The editor reports whether inference is active. At sample rates other than the trained rate, the plugin passes dry audio and clears unmatched output channels; it is not a resampler. The trained channel layout is required.
+
+The **Generated VST3 smoke build** workflow compiles a synthetic dual-control fixture and uploads a VST3 bundle if successful. This fixture is not a recreation of a reference plugin. Actual DAW loading, audio parity, host automation, CPU performance, tail and latency characterization remain to be validated.
