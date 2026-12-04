@@ -9,9 +9,23 @@ jobs:
         with:
           python-version: '3.11'
       - run: pip install -r Python/requirements.txt
-      - run: python Python/generator_smoke.py --output generated-smoke
+      - run: python Python/generator_smoke.py --output generated-smoke --fixture fixture.txt
       - run: cmake -S generated-smoke -B generated-smoke/build -A x64
-      - run: cmake --build generated-smoke/build --config Release --target SilverGenerated_VST3 --parallel 2
+      - run: cmake --build generated-smoke/build --config Release --target SilverGenerated_VST3 SilverVst3Check --parallel 2
+      - name: Load and validate generated plugin
+        shell: pwsh
+        run: |
+          $plugin = Get-ChildItem "generated-smoke/build/SilverGenerated_artefacts/Release/VST3" -Filter "*.vst3" | Select-Object -First 1
+          if (-not $plugin) { throw "VST3 bundle missing" }
+          $checker = "generated-smoke/build/SilverVst3Check_artefacts/Release/SilverVst3Check.exe"
+          & $checker $plugin.FullName fixture.txt 2>&1 | Tee-Object -FilePath validation-report.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Generated-VST3-validation
+          path: validation-report.txt
+          if-no-files-found: warn
       - uses: actions/upload-artifact@v4
         with:
           name: SilverSyntheticTest-Windows-x64
