@@ -5,7 +5,7 @@ from pathlib import Path
 import numpy as np
 from dataset import validate, read_float_wav
 from export_cpp import generate
-from neural_engine import predict
+from neural_engine import predict_aligned
 from conditioned import ConditionedPredictor
 from conditioned import load as load_single
 from dual_conditioned import load as load_dual
@@ -63,7 +63,7 @@ def evaluate(folder,report,kind=None):
     sr=report["sample_rate"]
     results=[]; error_energy=reference_energy=0.; samples=0
     for metadata,pos,x,y,warm in cases:
-        if pos is None: pred=predict(model,x)
+        if pos is None: pred=predict_aligned(model,x)
         else:
             rt=ConditionedPredictor(model)
             pred=np.concatenate([rt.process(x[i:i+4096],pos) for i in range(0,len(x),4096)])
@@ -73,7 +73,7 @@ def evaluate(folder,report,kind=None):
         results.append({**metadata,"metrics":metrics})
     if not samples: raise ValueError("No validation audio")
     return {"schema_version":1,"plugin_identifier":report["plugin_identifier"],
-            "sample_rate":sr,"model_kind":choice,"parameter_mode":mode,
+            "sample_rate":sr,"model_kind":choice,"parameter_mode":mode,"model_latency_samples":model.get("latency_samples",0),
             "rmse":float(np.sqrt(error_energy/samples)),
             "esr":error_energy/reference_energy if reference_energy>1e-20 else None,
             "validation_cases":results,
@@ -84,7 +84,7 @@ def main():
     p.add_argument("folder",type=Path)
     p.add_argument("report",type=Path)
     p.add_argument("--output",type=Path,required=True)
-    p.add_argument("--kind",choices=("fir","mlp","temporal_mlp","conditioned_temporal_mlp"))
+    p.add_argument("--kind",choices=("fir","delayed_fir","mlp","temporal_mlp","conditioned_temporal_mlp"))
     a=p.parse_args()
     r=json.loads(a.report.read_text(encoding="utf-8"))
     a.output.write_text(json.dumps(evaluate(a.folder,r,a.kind),indent=2,allow_nan=False),encoding="utf-8")
