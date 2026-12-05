@@ -90,6 +90,40 @@ def delayed_fir_train(clips,taps=256,latency=8,ridge=1e-6,max_rows=65536,
     if not np.isfinite(w).all() or not np.isfinite(bias).all(): raise ValueError("Invalid FIR fit")
     return {"kind":"delayed_fir","taps":taps,"latency_samples":latency,"weights":w.tolist(),"bias":bias.tolist()}
 
+def hybrid_fir_train(clips,taps,latency,sample_rate,cutoffs=(20.,40.,80.,160.,320.),ridge=1e-6,max_rows=65536):
+    """Fit FIR and parallel stable first-order lowpass states jointly.
+    Cutoffs are fixed, only the linear mixing weights are learned."""
+    if (not clips or type(taps) is not int or not 1<=taps<=256 or
+        type(latency) is not int or not 0<=latency<=min(taps-1,16) or
+        sample_rate not in (44100,48000,96000) or not 1<=len(cutoffs)<=8 or
+        list(cutoffs)!=sorted(set(cutoffs)) or any(not np.isfinite(f) or not 10<=f<=2000 for f in cutoffs) or
+        not np.isfinite(ridge) or ridge<=0 or max_rows<len(clips)):
+        raise ValueError("Invalid hybrid FIR/IIR settings")
+    ni=clips[0][0].shape[1]; no=clips[0][1].shape[1]
+    dim=ni*(taps+len(cutoffs))
+    gram=np.zeros((dim,dim)); cross=np.zeros((dim,no))
+    sx=np.zeros(dim); sy=np.zeros(no); count=0
+    for x,y,warm in clips:
+        if x.shape!=(len(y),ni) or y.shape[1]!=no or not 0<=warm<len(x)-latency:
+            raise ValueError("Invalid hybrid clip")
+        idx=np.linspace(warm,len(x)-1-latency,min(max_rows//len(clips),len(x)-latency-warm),dtype=int)
+        f=features(x,taps)
+        low=np.concatenate([bass_lowpass(x,sample_rate,hz) for hz in cutoffs],axis=1)
+        for offset in range(0,len(idx),2048):
+            rows=idx[offset:offset+2048]; at=rows+latency
+            a=np.column_stack([f[at].reshape(len(rows),ni*taps),low[at]])
+            b=y[rows].astype(np.float64)
+            gram+=a.T@a; cross+=a.T@b
+            sx+=a.sum(0); sy+=b.sum(0); count+=len(rows)
+    xm=sx/count; ym=sy/count
+    weights=np.linalg.solve(gram/count-np.outer(xm,xm)+ridge*np.eye(dim),cross/count-np.outer(xm,ym))
+    bias=ym-xm@weights
+    if not np.isfinite(weights).all() or not np.isfinite(bias).all():
+        raise ValueError("Nonfinite hybrid fit")
+    return {"kind":"hybrid_fir_iir","sample_rate":sample_rate,"taps":taps,"latency_samples":latency,
+            "cutoffs_hz":list(cutoffs),"weights":weights[:ni*taps].tolist(),
+            "iir_weights":weights[ni*taps:].tolist(),"bias":bias.tolist()}
+
 def mlp_train(clips,hidden=32,steps=800,batch=512,seed=42,lr=.003):
     if not clips or hidden<1 or steps<1 or batch<1 or lr<=0: raise ValueError("Invalid MLP settings")
     x=np.concatenate([a[w:] for a,b,w in clips]).astype(np.float64)
@@ -142,12 +176,18 @@ class TemporalPredictor:
 def predict(model,x):
     x=np.asarray(x,dtype=np.float64)
     out=[]
-    if model["kind"] in ("fir","delayed_fir"):
+    if model["kind"] in ("fir","delayed_fir","hybrid_fir_iir"):
         taps=model["taps"]; f=features(x,taps)
         weights=np.asarray(model["weights"]); bias=np.asarray(model["bias"])
+        low=None
+        if model["kind"]=="hybrid_fir_iir":
+            low=np.concatenate([bass_lowpass(x,model["sample_rate"],hz) for hz in model["cutoffs_hz"]],axis=1)
+            iw=np.asarray(model["iir_weights"])
         for i in range(0,len(x),4096):
             block=f[i:i+4096]
-            out.append(block.reshape(len(block),-1)@weights+bias)
+            pred=block.reshape(len(block),-1)@weights+bias
+            if low is not None: pred+=low[i:i+len(block)]@iw
+            out.append(pred)
     elif model["kind"]=="mlp":
         w1,b1,w2,b2=[np.asarray(model[k]) for k in ("w1","b1","w2","b2")]
         for i in range(0,len(x),4096):
@@ -165,7 +205,7 @@ def predict_aligned(model,x):
     """Remove only the model's explicitly declared latency for offline scoring.
     Flush with zero input as in the reference capture. Runtime predict is causal."""
     delay=model.get("latency_samples",0)
-    if type(delay) is not int or not 0<=delay<=16 or (delay and model["kind"]!="delayed_fir"):
+    if type(delay) is not int or not 0<=delay<=16 or (delay and model["kind"] not in ("delayed_fir","hybrid_fir_iir")):
         raise ValueError("Invalid model latency")
     if delay:
         return predict(model,np.pad(x,((0,delay),(0,0))))[delay:delay+len(x)]
@@ -206,7 +246,7 @@ def accept_bass_candidate(baseline,candidate):
     return (old is not None and new is not None and old>0 and new<=.9*old
             and candidate["rmse"]<=baseline["rmse"])
 
-def train_dataset(folder,taps=64,hidden=32,steps=800,include_temporal=True,adaptive=True,bass_refine=True):
+def train_dataset(folder,taps=64,hidden=32,steps=800,include_temporal=True,adaptive=True,bass_refine=True,hybrid=True):
     folder=Path(folder)
     validation=validate(folder)
     manifest=json.loads((folder/"manifest.json").read_text(encoding="utf-8"))
@@ -253,14 +293,32 @@ def train_dataset(folder,taps=64,hidden=32,steps=800,include_temporal=True,adapt
                     winner=candidate
             if winner is not None:
                 models=[m for m in models if m["kind"]!="delayed_fir"]+[winner]
+    hybrid_trials=[]
+    if adaptive and hybrid:
+        baseline=min(models,key=lambda m:m["validation"]["rmse"])
+        if baseline["kind"] in ("fir","delayed_fir"):
+            sr=manifest["sample_rate"]
+            metrics={**baseline["validation"],"bass_esr":bass_validation(baseline,held,sr)}
+            winner=None
+            for cutoffs in ((30.,80.,160.),(20.,40.,80.,160.,320.)):
+                candidate=hybrid_fir_train(train,baseline["taps"],baseline.get("latency_samples",0),sr,cutoffs)
+                candidate["validation"]=evaluate(candidate,held)
+                v={**candidate["validation"],"bass_esr":bass_validation(candidate,held,sr)}
+                accepted=accept_bass_candidate(metrics,v)
+                hybrid_trials.append({"cutoffs_hz":list(cutoffs),"baseline_kind":baseline["kind"],
+                    "baseline_rmse":metrics["rmse"],"baseline_bass_esr":metrics["bass_esr"],
+                    "eligible":accepted,**v})
+                if accepted and (winner is None or v["rmse"]<winner["validation"]["rmse"]):
+                    winner=candidate
+            if winner is not None: models.append(winner)
     # Validation ranks the candidates; it is not an independent final test.
     best=min(models,key=lambda m:m["validation"]["rmse"])["kind"]
     return {"schema_version":1,"plugin_identifier":manifest["plugin_identifier"],
             "plugin_version":manifest.get("plugin_version"),"sample_rate":manifest["sample_rate"],
             "input_channels":manifest["input_channels"],"output_channels":manifest["output_channels"],
             "alignment":manifest["alignment"],"parameter_mode":"fixed_snapshot","parameters":manifest["parameters"],
-            "training_config":{"fir_taps":taps,"mlp_hidden":hidden,"mlp_steps":steps,"temporal_enabled":include_temporal,"seed":42,"adaptive_fir":adaptive,"bass_refine":bass_refine},
-            "adaptive_fir_trials":trials,"bass_refinement_trials":bass_trials,
+            "training_config":{"fir_taps":taps,"mlp_hidden":hidden,"mlp_steps":steps,"temporal_enabled":include_temporal,"seed":42,"adaptive_fir":adaptive,"bass_refine":bass_refine,"hybrid":hybrid},
+            "adaptive_fir_trials":trials,"bass_refinement_trials":bass_trials,"hybrid_trials":hybrid_trials,
             "dataset":validation,"models":models,"best_on_validation":best,
             "warning":"Prototype fixed-setting models; no independent test set, dynamic controls or verified physical alignment. Temporal MLP uses fixed causal lag and RMS features; it is not a general recurrent network."}
 
@@ -274,8 +332,9 @@ def main():
     p.add_argument("--no-temporal",action="store_true")
     p.add_argument("--no-adaptive",action="store_true")
     p.add_argument("--no-bass-refine",action="store_true")
+    p.add_argument("--no-hybrid",action="store_true")
     a=p.parse_args()
-    report=train_dataset(a.folder,a.taps,a.hidden,a.steps,not a.no_temporal,not a.no_adaptive,not a.no_bass_refine)
+    report=train_dataset(a.folder,a.taps,a.hidden,a.steps,not a.no_temporal,not a.no_adaptive,not a.no_bass_refine,not a.no_hybrid)
     a.output.write_text(json.dumps(report,indent=2,allow_nan=False),encoding="utf-8")
 
 if __name__=="__main__": main()

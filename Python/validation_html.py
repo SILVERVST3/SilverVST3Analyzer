@@ -20,6 +20,12 @@ def render(fidelity,model_report):
             "</td><td>"+str(r["latency_samples"])+"</td><td>"+percent(r.get("esr"))+
             "</td><td>"+percent(r.get("bass_esr"))+"</td><td>"+
             ("Baseline" if "eligible" not in r else "Eligible" if r["eligible"] else "Rejected")+"</td></tr>")
+    hybrid_rows=[]
+    for r in model_report.get("hybrid_trials",[]):
+        hybrid_rows.append("<tr><td>"+", ".join(str(f) for f in r["cutoffs_hz"])+"</td><td>"+
+            percent(r["esr"])+"</td><td>"+percent(r["bass_esr"])+"</td><td>"+
+            ("Eligible" if r["eligible"] else "Rejected")+"</td></tr>")
+    hybrid_table=('<h2>Parallel FIR/IIR candidates</h2><table><thead><tr><th>Poles (Hz)</th><th>Global ESR</th><th>20–160 Hz ESR</th><th>Guard</th></tr></thead><tbody>'+''.join(hybrid_rows)+'</tbody></table>') if hybrid_rows else ''
     sections=[]
     for i,case in enumerate(fidelity.get("validation_cases",[])):
         for c in case["metrics"]["channels"]:
@@ -42,4 +48,4 @@ td,th{padding:8px;border-bottom:1px solid #394351;text-align:left;font-variant-n
 .track{height:14px;position:relative;background:#252d38;border-radius:3px}.track:before{content:"";position:absolute;left:50%;width:1px;height:100%;background:#a9b3be}
 .bar{position:absolute;height:100%;background:#81b7d0;border-radius:2px} .summary{padding:18px;background:#252d38;border-radius:8px}
 </style><h1>Silver Analyzer — validation</h1>'''+f'<p>{title}</p><div class="summary"><strong>{selected}</strong><p>ESR: {percent(esr)} · Residual/reference: {fmt(residual,2)} dB · RMSE: {fmt(fidelity.get("rmse"),6)} · Model latency: {fidelity.get("model_latency_samples",0)} samples</p></div>'+(
-    '<h2>Bass refinement trials</h2><table><thead><tr><th>Weight</th><th>Taps</th><th>Latency</th><th>Global ESR</th><th>20–160 Hz ESR</th><th>Guard</th></tr></thead><tbody>'+''.join(trial_rows)+'</tbody></table>' if trials else '')+''.join(sections)+'<p>Validation split reused for selection. These are output-energy comparisons, not transfer functions, listening scores, independent test results, or compiled VST3 measurements.</p></html>'
+    '<h2>Bass refinement trials</h2><table><thead><tr><th>Weight</th><th>Taps</th><th>Latency</th><th>Global ESR</th><th>20–160 Hz ESR</th><th>Guard</th></tr></thead><tbody>'+''.join(trial_rows)+'</tbody></table>' if trials else '')+hybrid_table+''.join(sections)+'<p>Validation split reused for selection. These are output-energy comparisons, not transfer functions, listening scores, independent test results, or compiled VST3 measurements.</p></html>'

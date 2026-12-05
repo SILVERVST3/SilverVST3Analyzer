@@ -35,3 +35,7 @@ Em Build Dataset, o treinamento compara o FIR de base, os modelos neurais existe
 ## Refinamento Beta 3
 
 O Analyzer aceita uma pasta de dataset ou um diretório pai com um único dataset encontrado até quatro níveis abaixo. Confirme o dataset no status.json. O novo ajuste de graves testa pesos 16 e 128 em um filtro de análise de 120 Hz, preservando o modelo anterior se não reduzir pelo menos 10% do ESR de 20–160 Hz sem aumentar o RMSE global. Abra fidelity.html na pasta de saída para visualizar o relatório local. O runtime permanece causal e com a mesma latência. Ainda não há validação independente do ALFA73 nem garantia de melhoria nos graves.
+
+## Beta 3.1
+
+Novo candidato FIR + banco IIR de polos estáveis. A escolha automática exige melhora nos graves sem piora no erro global; relatório HTML mostra os testes. A captura e os projetos anteriores permanecem compatíveis.

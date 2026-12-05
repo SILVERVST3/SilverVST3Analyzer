@@ -1133,7 +1133,7 @@ public:
 class App final : public juce::JUCEApplication {
     class Window final : public juce::DocumentWindow {
     public:
-        Window() : DocumentWindow("Silver VST3 Analyzer - Beta 3", juce::Colour(0xff202630), allButtons) {
+        Window() : DocumentWindow("Silver VST3 Analyzer - Beta 3.1", juce::Colour(0xff202630), allButtons) {
             setUsingNativeTitleBar(true); setContentOwned(new Host(), true); setResizable(true,true); setResizeLimits(950,650,3000,2000); centreWithSize(1000,700); setVisible(true);
         }
         void closeButtonPressed() override { juce::JUCEApplication::getInstance()->systemRequestedQuit(); }
@@ -1141,7 +1141,7 @@ class App final : public juce::JUCEApplication {
     std::unique_ptr<Window> window;
 public:
     const juce::String getApplicationName() override { return "Silver VST3 Analyzer"; }
-    const juce::String getApplicationVersion() override { return "0.3.0-beta.1"; }
+    const juce::String getApplicationVersion() override { return "0.3.0-beta.2"; }
     void initialise(const juce::String&) override { window = std::make_unique<Window>(); }
     void shutdown() override { window.reset(); }
 };

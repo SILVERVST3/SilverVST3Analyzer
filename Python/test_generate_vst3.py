@@ -7,7 +7,7 @@ from test_export_cpp import report
 class TestGenerator(unittest.TestCase):
     def test_all_modes(self):
         with tempfile.TemporaryDirectory() as tmp:
-            for i,(kind,nc) in enumerate((("fir",0),("mlp",0),("temporal_mlp",0),("conditioned_temporal_mlp",1),("conditioned_temporal_mlp",2))):
+            for i,(kind,nc) in enumerate((("fir",0),("hybrid_fir_iir",0),("mlp",0),("temporal_mlp",0),("conditioned_temporal_mlp",1),("conditioned_temporal_mlp",2))):
                 r,_=report(kind,2,2,nc)
                 path=Path(tmp)/str(i)
                 create_project(r,path,"Silver Model",f"Sm0{i}")

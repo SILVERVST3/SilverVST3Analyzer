@@ -64,7 +64,7 @@ public:
     bool acceptsMidi() const override {return false;}
     bool producesMidi() const override {return false;}
     bool isMidiEffect() const override {return false;}
-    double getTailLengthSeconds() const override {return 0.0;} // prototype, no measured tail metadata
+    double getTailLengthSeconds() const override {return supported()?Model::tailSeconds:0.0;} // FIR/IIR estimated decay; neural tail not characterized
     int getNumPrograms() override {return 1;}
     int getCurrentProgram() override {return 0;}
     void setCurrentProgram(int) override {}
@@ -201,7 +201,7 @@ cmake --build build --config Release --target SilverGenerated_VST3
 Trained rate: {report["sample_rate"]} Hz. Other rates pass dry audio (unmatched outputs are cleared).
 Exact trained input/output layout only. Controls are normalized and generic, in training order;
 dynamic automation has not been characterized. No Python or reference VST3 needed at runtime.
-The model reports its explicit causal latency at the trained rate; at other rates dry bypass has zero latency. Tail length is not characterized.
+The model reports its explicit causal latency at the trained rate; at other rates dry bypass has zero latency. Linear filters report an estimated decay tail; neural tail is not characterized.
 Review JUCE licensing and your authorization to model/distribute the reference behavior.
 Choose a distinct product name and plugin code for each different generated plugin.
 """}
@@ -218,7 +218,7 @@ def main():
     p.add_argument("--output",type=Path,required=True)
     p.add_argument("--name",required=True)
     p.add_argument("--code",required=True)
-    p.add_argument("--kind",choices=("fir","delayed_fir","mlp","temporal_mlp","conditioned_temporal_mlp"))
+    p.add_argument("--kind",choices=("fir","delayed_fir","hybrid_fir_iir","mlp","temporal_mlp","conditioned_temporal_mlp"))
     a=p.parse_args()
     create_project(json.loads(a.report.read_text(encoding="utf-8")),a.output,a.name,a.code,a.kind)
 
