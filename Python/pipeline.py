@@ -65,6 +65,7 @@ def run(dataset,output,name,code):
         from dual_conditioned import train_dataset as train_dual
         from fidelity_dataset import evaluate
         from generate_vst3 import create_project
+        from validation_html import render
         dataset=resolve_dataset(dataset)
         status["dataset_folder"]=str(dataset)
         markers=[(file,mode,trainer) for file,mode,trainer in (
@@ -80,6 +81,7 @@ def run(dataset,output,name,code):
         update("fidelity")
         fidelity=evaluate(dataset,report)
         atomic_json(output/"fidelity.json",fidelity)
+        (output/"fidelity.html").write_text(render(fidelity,report),encoding="utf-8")
         status["validation_rmse"]=fidelity["rmse"]
         status["validation_esr"]=fidelity["esr"]
         status["model_latency_samples"]=fidelity.get("model_latency_samples",0)

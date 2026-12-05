@@ -21,6 +21,7 @@ class TestPipeline(unittest.TestCase):
             self.assertTrue((output/"Plugin/.github/workflows/windows.yml").is_file())
             self.assertTrue((output/"models.json").is_file())
             self.assertTrue((output/"fidelity.json").is_file())
+            self.assertIn("Validation split reused",(output/"fidelity.html").read_text(encoding="utf-8"))
             with self.assertRaises(FileExistsError): run(dataset,output,"Silver Model","Sm01")
     def test_failure(self):
         with tempfile.TemporaryDirectory() as tmp:
