@@ -10,6 +10,38 @@ def atomic_json(path, data):
     temp.write_text(json.dumps(data,indent=2,allow_nan=False),encoding="utf-8")
     temp.replace(path)
 
+DATASET_MARKERS=("manifest.json","conditioned.json","dual.json")
+
+def resolve_dataset(folder):
+    """Accept the dataset root or a parent with one unambiguous dataset.
+    Never descend into a recognized conditioned dataset's snapshots."""
+    folder=Path(folder).resolve()
+    def markers(p):
+        return [name for name in DATASET_MARKERS if (p/name).is_file()]
+    if not folder.is_dir():
+        raise ValueError("Selected dataset folder does not exist")
+    frontier=[folder]; found=[]; visited=0
+    for depth in range(5):
+        following=[]
+        for path in frontier:
+            visited+=1
+            if visited>512: raise ValueError("Too many folders; select the dataset directly")
+            hits=markers(path)
+            if len(hits)>1: raise ValueError("Ambiguous dataset manifests in "+str(path))
+            if hits:
+                found.append(path)
+                if len(found)>1: raise ValueError("Multiple datasets found; select one dataset folder directly")
+                continue
+            if depth<4:
+                following.extend(p for p in sorted(path.iterdir()) if p.is_dir()
+                                 and not p.is_symlink() and not p.name.startswith(".")
+                                 and not p.name.startswith("Silver-model") and p.name!="Plugin")
+        frontier=following
+        if not frontier: break
+    if not found:
+        raise ValueError("No dataset found. Select the extracted folder with manifest.json, conditioned.json or dual.json and WAV files.")
+    return found[0]
+
 def run(dataset,output,name,code):
     dataset=Path(dataset).resolve()
     output=Path(output).resolve()
@@ -33,6 +65,8 @@ def run(dataset,output,name,code):
         from dual_conditioned import train_dataset as train_dual
         from fidelity_dataset import evaluate
         from generate_vst3 import create_project
+        dataset=resolve_dataset(dataset)
+        status["dataset_folder"]=str(dataset)
         markers=[(file,mode,trainer) for file,mode,trainer in (
             ("manifest.json","fixed_snapshot",train_fixed),
             ("conditioned.json","single_control",train_single),
@@ -50,6 +84,8 @@ def run(dataset,output,name,code):
         status["validation_esr"]=fidelity["esr"]
         status["model_latency_samples"]=fidelity.get("model_latency_samples",0)
         status["model_kind"]=fidelity.get("model_kind","unknown")
+        status["bass_refinement_trials"]=report.get("bass_refinement_trials",[])
+        status["reference_peak_warning"]=any(c.get("output_peak",0)>1.0 for c in report.get("dataset",{}).get("clips",[]))
         update("generating")
         create_project(report,output/"Plugin",name,code)
         status["project"]="Plugin"
