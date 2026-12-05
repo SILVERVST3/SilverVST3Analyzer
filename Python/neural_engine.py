@@ -173,6 +173,64 @@ class TemporalPredictor:
             return np.empty((0,len(self.network["b2"])),dtype=np.float64)
         return predict(self.network,f)
 
+RESIDUAL_LAGS=(0,1,2,4,8,16,32)
+
+def residual_features(x,linear,lags):
+    """Bounded causal even/odd features. Lag-major input pairs, then output pairs.
+    No lookahead: the base model supplies its own declared alignment delay."""
+    x=np.clip(np.asarray(x,dtype=np.float64),-1.,1.)
+    linear=np.clip(np.asarray(linear,dtype=np.float64)*.25,-1.,1.)
+    padded=np.pad(x,((max(lags),0),(0,0)))
+    parts=[]
+    for lag in lags:
+        z=padded[max(lags)-lag:max(lags)-lag+len(x)]
+        parts.extend((z*z,z*z*z))
+    parts.extend((linear*linear,linear*linear*linear))
+    return np.concatenate(parts,axis=1)
+
+def residual_train(clips,base,method="polynomial",hidden=32,steps=1200,seed=42):
+    """Fit a bounded nonlinear correction to a frozen linear model.
+    Training and prediction use identical causal feature timing."""
+    if not clips or base["kind"] not in ("fir","delayed_fir","hybrid_fir_iir") or method not in ("polynomial","mlp"):
+        raise ValueError("Invalid residual training configuration")
+    delay=base.get("latency_samples",0); lags=list(RESIDUAL_LAGS)
+    enriched=[]; peak=0.
+    for x,y,warm in clips:
+        if not 0<=warm<len(x) or len(x)!=len(y):
+            raise ValueError("Invalid residual training clip")
+        xp=np.pad(x,((0,delay),(0,0)))
+        linear=predict(base,xp)
+        f=residual_features(xp,linear,lags)[delay:delay+len(x)]
+        target=y.astype(np.float64)-linear[delay:delay+len(x)]
+        peak=max(peak,float(np.max(np.abs(target[warm:]))))
+        enriched.append((f,target,warm))
+    bound=min(4.,max(1e-6,1.25*peak))
+    if method=="polynomial":
+        rows=[]; targets=[]
+        for a,b,warm in enriched:
+            idx=np.linspace(warm,len(a)-1,min(65536//len(enriched),len(a)-warm),dtype=int)
+            rows.append(a[idx]); targets.append(b[idx])
+        a=np.concatenate(rows); b=np.concatenate(targets)
+        # No intercept: a zero feature vector has zero correction.
+        weights=np.linalg.solve(a.T@a/len(a)+1e-7*np.eye(a.shape[1]),a.T@b/len(a))
+        network={"kind":"polynomial","weights":weights.tolist()}
+    else:
+        network=mlp_train(enriched,hidden=hidden,steps=steps,seed=seed,lr=.002)
+    return {"kind":"nonlinear_residual","base":{k:v for k,v in base.items() if k!="validation"},
+            "latency_samples":delay,"lags":lags,"residual_limit":bound,"network":network}
+
+def accept_residual_candidate(baseline,candidate):
+    """Require >=2% global RMSE improvement, no per-clip regression,
+    and no more than 2% relative low-band ESR increase if measurable."""
+    if not baseline["rmse"]>0 or candidate["rmse"]>baseline["rmse"]*.98:
+        return False
+    old={c["clip_id"]:c["rmse"] for c in baseline["clips"]}
+    new={c["clip_id"]:c["rmse"] for c in candidate["clips"]}
+    if old.keys()!=new.keys() or any(new[k]>old[k] for k in old):
+        return False
+    a,b=baseline.get("bass_esr"),candidate.get("bass_esr")
+    return a is None or (b is not None and b<=a*1.02)
+
 def predict(model,x):
     x=np.asarray(x,dtype=np.float64)
     out=[]
@@ -188,6 +246,16 @@ def predict(model,x):
             pred=block.reshape(len(block),-1)@weights+bias
             if low is not None: pred+=low[i:i+len(block)]@iw
             out.append(pred)
+    elif model["kind"]=="nonlinear_residual":
+        linear=predict(model["base"],x)
+        f=residual_features(x,linear,model["lags"])
+        net=model["network"]
+        if net["kind"]=="polynomial":
+            correction=f@np.asarray(net["weights"])
+        else:
+            # Subtract the learned zero-feature offset, avoiding extra DC.
+            correction=predict(net,f)-predict(net,np.zeros((1,f.shape[1])))
+        out.append(linear+np.clip(correction,-model["residual_limit"],model["residual_limit"]))
     elif model["kind"]=="mlp":
         w1,b1,w2,b2=[np.asarray(model[k]) for k in ("w1","b1","w2","b2")]
         for i in range(0,len(x),4096):
@@ -205,7 +273,7 @@ def predict_aligned(model,x):
     """Remove only the model's explicitly declared latency for offline scoring.
     Flush with zero input as in the reference capture. Runtime predict is causal."""
     delay=model.get("latency_samples",0)
-    if type(delay) is not int or not 0<=delay<=16 or (delay and model["kind"] not in ("delayed_fir","hybrid_fir_iir")):
+    if type(delay) is not int or not 0<=delay<=16 or (delay and model["kind"] not in ("delayed_fir","hybrid_fir_iir","nonlinear_residual")):
         raise ValueError("Invalid model latency")
     if delay:
         return predict(model,np.pad(x,((0,delay),(0,0))))[delay:delay+len(x)]
@@ -246,7 +314,7 @@ def accept_bass_candidate(baseline,candidate):
     return (old is not None and new is not None and old>0 and new<=.9*old
             and candidate["rmse"]<=baseline["rmse"])
 
-def train_dataset(folder,taps=64,hidden=32,steps=800,include_temporal=True,adaptive=True,bass_refine=True,hybrid=True):
+def train_dataset(folder,taps=64,hidden=32,steps=800,include_temporal=True,adaptive=True,bass_refine=True,hybrid=True,nonlinear=True):
     folder=Path(folder)
     validation=validate(folder)
     manifest=json.loads((folder/"manifest.json").read_text(encoding="utf-8"))
@@ -311,14 +379,32 @@ def train_dataset(folder,taps=64,hidden=32,steps=800,include_temporal=True,adapt
                 if accepted and (winner is None or v["rmse"]<winner["validation"]["rmse"]):
                     winner=candidate
             if winner is not None: models.append(winner)
+    residual_trials=[]
+    if nonlinear:
+        baseline=min(models,key=lambda m:m["validation"]["rmse"])
+        if baseline["kind"] in ("fir","delayed_fir","hybrid_fir_iir"):
+            sr=manifest["sample_rate"]
+            baseline_metrics={**baseline["validation"],"bass_esr":bass_validation(baseline,held,sr)}
+            winner=None
+            for method in ("polynomial","mlp"):
+                candidate=residual_train(train,baseline,method,hidden=hidden,steps=max(1200,steps))
+                candidate["validation"]=evaluate(candidate,held)
+                metrics={**candidate["validation"],"bass_esr":bass_validation(candidate,held,sr)}
+                eligible=accept_residual_candidate(baseline_metrics,metrics)
+                residual_trials.append({"method":method,"baseline_kind":baseline["kind"],
+                    "baseline_rmse":baseline_metrics["rmse"],"baseline_bass_esr":baseline_metrics["bass_esr"],
+                    "eligible":eligible,**metrics})
+                if eligible and (winner is None or metrics["rmse"]<winner["validation"]["rmse"]):
+                    winner=candidate
+            if winner is not None: models.append(winner)
     # Validation ranks the candidates; it is not an independent final test.
     best=min(models,key=lambda m:m["validation"]["rmse"])["kind"]
     return {"schema_version":1,"plugin_identifier":manifest["plugin_identifier"],
             "plugin_version":manifest.get("plugin_version"),"sample_rate":manifest["sample_rate"],
             "input_channels":manifest["input_channels"],"output_channels":manifest["output_channels"],
             "alignment":manifest["alignment"],"parameter_mode":"fixed_snapshot","parameters":manifest["parameters"],
-            "training_config":{"fir_taps":taps,"mlp_hidden":hidden,"mlp_steps":steps,"temporal_enabled":include_temporal,"seed":42,"adaptive_fir":adaptive,"bass_refine":bass_refine,"hybrid":hybrid},
-            "adaptive_fir_trials":trials,"bass_refinement_trials":bass_trials,"hybrid_trials":hybrid_trials,
+            "training_config":{"fir_taps":taps,"mlp_hidden":hidden,"mlp_steps":steps,"temporal_enabled":include_temporal,"seed":42,"adaptive_fir":adaptive,"bass_refine":bass_refine,"hybrid":hybrid,"nonlinear":nonlinear},
+            "adaptive_fir_trials":trials,"bass_refinement_trials":bass_trials,"hybrid_trials":hybrid_trials,"residual_trials":residual_trials,
             "dataset":validation,"models":models,"best_on_validation":best,
             "warning":"Prototype fixed-setting models; no independent test set, dynamic controls or verified physical alignment. Temporal MLP uses fixed causal lag and RMS features; it is not a general recurrent network."}
 
@@ -333,8 +419,9 @@ def main():
     p.add_argument("--no-adaptive",action="store_true")
     p.add_argument("--no-bass-refine",action="store_true")
     p.add_argument("--no-hybrid",action="store_true")
+    p.add_argument("--no-nonlinear",action="store_true")
     a=p.parse_args()
-    report=train_dataset(a.folder,a.taps,a.hidden,a.steps,not a.no_temporal,not a.no_adaptive,not a.no_bass_refine,not a.no_hybrid)
+    report=train_dataset(a.folder,a.taps,a.hidden,a.steps,not a.no_temporal,not a.no_adaptive,not a.no_bass_refine,not a.no_hybrid,not a.no_nonlinear)
     a.output.write_text(json.dumps(report,indent=2,allow_nan=False),encoding="utf-8")
 
 if __name__=="__main__": main()

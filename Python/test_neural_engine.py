@@ -34,7 +34,7 @@ class TestEndToEnd(unittest.TestCase):
         fixture=TestDataset("test_valid")
         fixture.setUp()
         try:
-            report=train_dataset(fixture.folder,taps=4,hidden=8,steps=10,adaptive=False)
+            report=train_dataset(fixture.folder,taps=4,hidden=8,steps=10,adaptive=False,nonlinear=False)
             self.assertEqual(report["best_on_validation"],"fir")
             self.assertEqual(report["parameter_mode"],"fixed_snapshot")
             self.assertLess(report["models"][0]["validation"]["rmse"],.0001)

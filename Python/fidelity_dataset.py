@@ -84,7 +84,7 @@ def main():
     p.add_argument("folder",type=Path)
     p.add_argument("report",type=Path)
     p.add_argument("--output",type=Path,required=True)
-    p.add_argument("--kind",choices=("fir","delayed_fir","hybrid_fir_iir","mlp","temporal_mlp","conditioned_temporal_mlp"))
+    p.add_argument("--kind",choices=("fir","delayed_fir","hybrid_fir_iir","nonlinear_residual","mlp","temporal_mlp","conditioned_temporal_mlp"))
     a=p.parse_args()
     r=json.loads(a.report.read_text(encoding="utf-8"))
     a.output.write_text(json.dumps(evaluate(a.folder,r,a.kind),indent=2,allow_nan=False),encoding="utf-8")

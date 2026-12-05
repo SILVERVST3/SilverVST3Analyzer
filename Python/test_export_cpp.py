@@ -27,6 +27,11 @@ def report(kind,ni=2,no=2,nc=0):
         if kind=="hybrid_fir_iir":
             m.update(sample_rate=48000,cutoffs_hz=[20.,80.,320.],
                      iir_weights=rng.normal(0,.2,(ni*3,no)).tolist())
+    elif kind=="nonlinear_residual":
+        _,base=report("hybrid_fir_iir",ni,no)
+        lags=[0,1,4]; n=2*(ni*len(lags)+no)
+        m={"kind":kind,"base":base,"latency_samples":4,"lags":lags,"residual_limit":.2,
+           "network":network(n,no)}
     elif kind=="mlp":
         m=network(ni,no)
     else:
@@ -61,10 +66,12 @@ int main() {
 """
 
 class TestExport(unittest.TestCase):
-    def compare(self,kind,ni=2,no=2,nc=0):
+    def compare(self,kind,ni=2,no=2,nc=0,polynomial=False):
         compiler=shutil.which("g++") or shutil.which("clang++")
         if compiler is None: self.fail("A C++ compiler is required for export parity tests")
         r,m=report(kind,ni,no,nc)
+        if polynomial:
+            m["network"]={"kind":"polynomial","weights":np.random.default_rng(44).normal(0,.3,(2*(ni*len(m["lags"])+no),no)).tolist()}
         rng=np.random.default_rng(32)
         x=rng.uniform(-.8,.8,(1301,ni))
         params=(.25,.75)[:nc]
@@ -86,6 +93,11 @@ class TestExport(unittest.TestCase):
         np.testing.assert_array_equal(actual[:len(x)],actual[len(x):])
     def test_fir(self): self.compare("fir")
     def test_delayed_fir(self): self.compare("delayed_fir")
+    def test_residual_mlp(self): self.compare("nonlinear_residual")
+    def test_residual_polynomial(self): self.compare("nonlinear_residual",1,1,polynomial=True)
+    def test_bad_residual_delay(self):
+        r,m=report("nonlinear_residual"); m["latency_samples"]=2
+        with self.assertRaises(ValueError): generate(r)
     def test_hybrid(self): self.compare("hybrid_fir_iir")
     def test_hybrid_mono(self): self.compare("hybrid_fir_iir",1,1)
     def test_invalid_hybrid(self):

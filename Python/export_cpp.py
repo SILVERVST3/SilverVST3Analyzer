@@ -44,10 +44,12 @@ def generate(report,kind=None):
     else:
         choice=kind or report["best_on_validation"]
         candidates=[m for m in report["models"] if m["kind"]==choice]
-        if len(candidates)!=1 or choice not in ("fir","delayed_fir","hybrid_fir_iir","mlp","temporal_mlp"):
+        if len(candidates)!=1 or choice not in ("fir","delayed_fir","hybrid_fir_iir","nonlinear_residual","mlp","temporal_mlp"):
             raise ValueError("Unknown or ambiguous model")
         model=candidates[0]
     k=model["kind"]
+    if k=="nonlinear_residual":
+        return generate_residual(report,model,sr,ni,no,nc)
     latency=integer(model.get("latency_samples",0),0,16)
     if k not in ("delayed_fir","hybrid_fir_iir") and latency: raise ValueError("Unexpected model latency")
     if k in ("delayed_fir","hybrid_fir_iir") and "latency_samples" not in model: raise ValueError("Missing model latency")
@@ -170,11 +172,93 @@ private:
     code+="};\n} // namespace silver_generated\n"
     return code
 
+def generate_residual(report,model,sr,ni,no,nc):
+    if nc or model["base"]["kind"] not in ("fir","delayed_fir","hybrid_fir_iir"):
+        raise ValueError("Residual requires a fixed linear base")
+    base=model["base"]
+    delay=integer(model["latency_samples"],0,16)
+    if delay!=base.get("latency_samples",0): raise ValueError("Residual latency mismatch")
+    lags=model["lags"]
+    if not 1<=len(lags)<=16 or lags!=sorted(set(lags)) or lags[0]!=0:
+        raise ValueError("Invalid residual lags")
+    for lag in lags: integer(lag,0,64)
+    limit=float(model["residual_limit"])
+    if not math.isfinite(limit) or not 1e-6<=limit<=4.: raise ValueError("Invalid residual limit")
+    n=2*(ni*len(lags)+no); taps=lags[-1]+1
+    net=model["network"]
+    code=generate({**report,"models":[base],"best_on_validation":base["kind"]})
+    code=code.replace("class Model final","class LinearBase final")
+    code=code.removesuffix("} // namespace silver_generated\n")
+    code+=f"""class Model final {{
+public:
+    static constexpr int sampleRate={sr}, inputs={ni}, outputs={no}, controls=0, latencySamples={delay};
+    static constexpr double tailSeconds=LinearBase::tailSeconds+{taps-1}.0/sampleRate;
+    using Input=LinearBase::Input;
+    using Output=LinearBase::Output;
+    using Controls=LinearBase::Controls;
+    static constexpr bool supportsSampleRate(double rate) noexcept {{ return rate==sampleRate; }}
+    void reset() noexcept {{ base.reset(); history={{}}; cursor=0; }}
+    Output process(const Input& in,const Controls& = {{}}) noexcept {{
+        for(double x:in) if(!std::isfinite(x)) {{ reset(); return {{}}; }}
+        const auto linear=base.process(in);
+        for(int c=0;c<inputs;++c) history[cursor][c]=std::clamp(in[c],-1.0,1.0);
+        std::array<double,{n}> f{{}}; int j=0;
+        for(int lag:lags) {{
+            const auto& row=history[(cursor+{taps}-lag)%{taps}];
+            for(double x:row) f[j++]=x*x;
+            for(double x:row) f[j++]=x*x*x;
+        }}
+        cursor=(cursor+1)%{taps};
+        for(double x:linear) {{ x=std::clamp(x*.25,-1.0,1.0); f[j++]=x*x; }}
+        for(double x:linear) {{ x=std::clamp(x*.25,-1.0,1.0); f[j++]=x*x*x; }}
+        Output out=linear;
+"""
+    if net["kind"]=="polynomial":
+        code+=f"""        for(int o=0;o<outputs;++o) {{
+            double r=0.;
+            for(int i=0;i<{n};++i) r+=f[i]*rw[i*outputs+o];
+            out[o]+=std::clamp(r,-limit,limit);
+        }}
+"""
+        weights=declaration("rw",array(net["weights"],(n,no)))
+    elif net["kind"]=="mlp":
+        if net.get("activation")!="tanh": raise ValueError("Invalid residual activation")
+        h=integer(len(net["b1"]),1,512)
+        scales=[float(net[k]) for k in ("input_scale","output_scale")]
+        if any(not math.isfinite(v) or not 1e-12<=v<=1e6 for v in scales): raise ValueError("Invalid residual scale")
+        code+=f"""        std::array<double,{h}> hidden{{}};
+        for(int u=0;u<{h};++u) {{
+            double sum=b1[u];
+            for(int i=0;i<{n};++i) sum+=(f[i]/inputScale)*w1[i*{h}+u];
+            hidden[u]=std::tanh(sum)-std::tanh(b1[u]);
+        }}
+        for(int o=0;o<outputs;++o) {{
+            double r=0.;
+            for(int u=0;u<{h};++u) r+=hidden[u]*w2[u*outputs+o];
+            out[o]+=std::clamp(r*outputScale,-limit,limit);
+        }}
+"""
+        weights=f"    inline static constexpr double inputScale={literal(scales[0])}, outputScale={literal(scales[1])};\n"
+        for name,shape in (("w1",(n,h)),("b1",(h,)),("w2",(h,no)),("b2",(no,))):
+            checked=array(net[name],shape)
+            if name!="b2": weights+=declaration(name,checked)
+    else: raise ValueError("Unknown residual network")
+    code+=f"""        for(auto& x:out) if(!std::isfinite(x)) {{ reset(); return {{}}; }}
+        return out;
+    }}
+private:
+    LinearBase base;
+    std::array<Input,{taps}> history{{}};
+    int cursor=0;
+    inline static constexpr int lags[]={{"""+",".join(map(str,lags))+"};\n"
+    code+=f"    inline static constexpr double limit={literal(limit)};\n"+weights
+    return code+"};\n} // namespace silver_generated\n"
+
 def main():
     p=argparse.ArgumentParser()
     p.add_argument("report",type=Path)
     p.add_argument("--output",type=Path,required=True)
-    p.add_argument("--kind",choices=("fir","delayed_fir","hybrid_fir_iir","mlp","temporal_mlp","conditioned_temporal_mlp"))
+    p.add_argument("--kind",choices=("fir","delayed_fir","hybrid_fir_iir","nonlinear_residual","mlp","temporal_mlp","conditioned_temporal_mlp"))
     a=p.parse_args()
     header=generate(json.loads(a.report.read_text(encoding="utf-8")),a.kind)
     a.output.write_text(header,encoding="utf-8")

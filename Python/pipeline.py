@@ -88,6 +88,7 @@ def run(dataset,output,name,code):
         status["model_kind"]=fidelity.get("model_kind","unknown")
         status["bass_refinement_trials"]=report.get("bass_refinement_trials",[])
         status["hybrid_trials"]=report.get("hybrid_trials",[])
+        status["residual_trials"]=report.get("residual_trials",[])
         status["reference_peak_warning"]=any(c.get("output_peak",0)>1.0 for c in report.get("dataset",{}).get("clips",[]))
         update("generating")
         create_project(report,output/"Plugin",name,code)

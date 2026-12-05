@@ -1,4 +1,4 @@
-# Silver VST3 Analyzer — Beta 3 (0.3.0-beta.1)
+# Silver VST3 Analyzer — Beta 3 (0.4.0-beta.1)
 
 Versão experimental Windows x64, para testes com efeitos VST3 que você tem autorização para analisar. Não é recomendada para sessões críticas. Não altera arquivos do plugin de referência, nem requer contornar sua licença.
 
@@ -36,6 +36,10 @@ Em Build Dataset, o treinamento compara o FIR de base, os modelos neurais existe
 
 O Analyzer aceita uma pasta de dataset ou um diretório pai com um único dataset encontrado até quatro níveis abaixo. Confirme o dataset no status.json. O novo ajuste de graves testa pesos 16 e 128 em um filtro de análise de 120 Hz, preservando o modelo anterior se não reduzir pelo menos 10% do ESR de 20–160 Hz sem aumentar o RMSE global. Abra fidelity.html na pasta de saída para visualizar o relatório local. O runtime permanece causal e com a mesma latência. Ainda não há validação independente do ALFA73 nem garantia de melhoria nos graves.
 
-## Beta 3.1
+## Beta 4
 
 Novo candidato FIR + banco IIR de polos estáveis. A escolha automática exige melhora nos graves sem piora no erro global; relatório HTML mostra os testes. A captura e os projetos anteriores permanecem compatíveis.
+
+## Beta 4 — saturação experimental
+
+Dois modelos residuais testados sobre o melhor modelo linear: polinomial (termos pares e ímpares) e MLP tanh. Seleção protegida por erro global, por sinal de validação e graves. Verifique residual_trials e fidelity.html. Não é uma garantia de reprodução de harmônicos; testes específicos e validação musical independente ainda pendentes.

@@ -218,7 +218,7 @@ def main():
     p.add_argument("--output",type=Path,required=True)
     p.add_argument("--name",required=True)
     p.add_argument("--code",required=True)
-    p.add_argument("--kind",choices=("fir","delayed_fir","hybrid_fir_iir","mlp","temporal_mlp","conditioned_temporal_mlp"))
+    p.add_argument("--kind",choices=("fir","delayed_fir","hybrid_fir_iir","nonlinear_residual","mlp","temporal_mlp","conditioned_temporal_mlp"))
     a=p.parse_args()
     create_project(json.loads(a.report.read_text(encoding="utf-8")),a.output,a.name,a.code,a.kind)
 

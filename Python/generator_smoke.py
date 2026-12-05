@@ -13,6 +13,7 @@ def main():
     p.add_argument("--fixture",type=Path)
     p.add_argument("--delayed",action="store_true")
     p.add_argument("--hybrid",action="store_true")
+    p.add_argument("--residual",action="store_true")
     a=p.parse_args()
     model={"kind":"conditioned_temporal_mlp","sample_rate":48000,"input_channels":2,
            "lags":[0,1],"times_ms":[10.0],"control_count":2,"conditioning":"2*position-1",
@@ -21,18 +22,22 @@ def main():
                       "b1":[0.,0.],"w2":[[1.,0.],[0.,1.]],"b2":[0.,0.]}}
     r={"schema_version":1,"alignment":"reported_latency_removed","sample_rate":48000,
        "input_channels":2,"output_channels":2,"parameter_mode":"dual_control","model":model}
-    if a.delayed or a.hybrid:
+    if a.delayed or a.hybrid or a.residual:
         weights=np.zeros((32,2))
         weights[0,0]=.15; weights[8,0]=.7
         weights[16,1]=.15; weights[24,1]=.7
         model={"kind":"delayed_fir","taps":16,"latency_samples":8,
                "weights":weights.tolist(),"bias":[0.,0.]}
-        if a.hybrid:
+        if a.hybrid or a.residual:
             model.update(kind="hybrid_fir_iir",sample_rate=48000,cutoffs_hz=[20.,80.,320.],
                          iir_weights=[[.1,.02],[.01,.12],[.03,0.],[0.,.04],[-.02,.01],[.02,-.01]])
+        if a.residual:
+            weights=np.zeros((2*(2*3+2),2)); weights[0,0]=.08; weights[3,1]=-.12
+            model={"kind":"nonlinear_residual","base":model,"latency_samples":8,"lags":[0,1,4],
+                   "residual_limit":.25,"network":{"kind":"polynomial","weights":weights.tolist()}}
         r.pop("model")
         r.update(parameter_mode="fixed_snapshot",models=[model],best_on_validation=model["kind"])
-    create_project(r,a.output,"Silver Synthetic Hybrid" if a.hybrid else "Silver Synthetic Delayed" if a.delayed else "Silver Synthetic Test","Smh1" if a.hybrid else "Smd1" if a.delayed else "Smt1")
+    create_project(r,a.output,"Silver Synthetic Residual" if a.residual else "Silver Synthetic Hybrid" if a.hybrid else "Silver Synthetic Delayed" if a.delayed else "Silver Synthetic Test","Smr1" if a.residual else "Smh1" if a.hybrid else "Smd1" if a.delayed else "Smt1")
     if a.fixture:
         source=Path(__file__).resolve().parents[1]/"Source"/"GeneratedVst3Check.cpp"
         shutil.copyfile(source,a.output/"Source"/source.name)
@@ -62,7 +67,7 @@ def write_fixture(model,path):
     with Path(path).open("w",encoding="utf-8") as f:
         f.write(str(len(cases))+"\n")
         for sr,block,p in cases:
-            delayed=model["kind"] in ("delayed_fir","hybrid_fir_iir")
+            delayed=model["kind"] in ("delayed_fir","hybrid_fir_iir","nonlinear_residual")
             if delayed: p=()
             y=(predict(model,x) if delayed else ConditionedPredictor(model).process(x,p)) if sr==48000 else x
             latency=model.get("latency_samples",0) if sr==48000 else 0

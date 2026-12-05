@@ -6,7 +6,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        fixture: [conditioned, delayed, hybrid]
+        fixture: [conditioned, delayed, hybrid, residual]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -19,6 +19,7 @@ jobs:
           $extra = @()
           if ("${{ matrix.fixture }}" -eq "delayed") { $extra += "--delayed" }
           if ("${{ matrix.fixture }}" -eq "hybrid") { $extra += "--hybrid" }
+          if ("${{ matrix.fixture }}" -eq "residual") { $extra += "--residual" }
           python Python/generator_smoke.py --output generated-smoke --fixture fixture.txt @extra
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - run: cmake -S generated-smoke -B generated-smoke/build -A x64
