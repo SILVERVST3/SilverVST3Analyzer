@@ -9,6 +9,7 @@
 #include <vector>
 #include <algorithm>
 #include <initializer_list>
+#include <regex>
 class Host final : public juce::Component, private juce::Timer {
     juce::AudioPluginFormatManager formats;
     std::unique_ptr<juce::AudioPluginInstance> plugin;
@@ -127,7 +128,9 @@ class Host final : public juce::Component, private juce::Timer {
             +"\nValidation ESR: "+status.getProperty("validation_esr",{}).toString()
             +"\nModel: "+status.getProperty("model_kind",{}).toString()
             +"\nModel latency (samples): "+status.getProperty("model_latency_samples",{}).toString();
-        else if(!cancelled) report+="\n"+status.getProperty("error",{}).toString();
+        if(complete && static_cast<bool>(status.getProperty("reference_peak_warning",false)))
+            report+="\nWarning: reference peaks exceed 0 dBFS. Keep headroom in your DAW.";
+        else if(!complete && !cancelled) report+="\n"+status.getProperty("error",{}).toString();
         info.setText(report);
     }
     void timerCallback() override {
@@ -151,6 +154,12 @@ class Host final : public juce::Component, private juce::Timer {
         if(!script.existsAsFile()) {info.setText("Python/pipeline.py missing beside the executable.");return;}
         const auto python=pythonPath.getText().trim(), name=modelName.getText().trim(), code=modelCode.getText().trim();
         if(python.isEmpty()||name.isEmpty()||code.isEmpty()) {info.setText("Enter Python executable, product name and unique four-character plugin code.");return;}
+        if(!std::regex_match(name.toStdString(),std::regex("[A-Za-z][A-Za-z0-9 _-]{0,47}"))) {
+            info.setText("Invalid product name: use 1-48 ASCII letters, digits, spaces, hyphens or underscores, starting with a letter.");return;
+        }
+        if(!std::regex_match(code.toStdString(),std::regex("[A-Z][A-Za-z0-9]{3}"))) {
+            info.setText("Invalid plugin code: four alphanumeric characters, first uppercase (e.g. Sm01).");return;
+        }
         modelOutput=folder.getParentDirectory().getNonexistentChildFile("Silver-model","",true);
         juce::StringArray args;
         args.add(python); args.add(script.getFullPathName());
@@ -1069,7 +1078,7 @@ public:
         cancelCapture.onClick=[this] {stopCapture("Capture cancelled. Partial files retained.");};
         trainModel.onClick=[this] {
             if(modelProcess) return;
-            saveChooser=std::make_unique<juce::FileChooser>("Choose completed Silver dataset folder",juce::File::getSpecialLocation(juce::File::userDocumentsDirectory));
+            saveChooser=std::make_unique<juce::FileChooser>("Choose dataset folder or its parent",juce::File::getSpecialLocation(juce::File::userDocumentsDirectory));
             saveChooser->launchAsync(juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectDirectories,
                 [safe=juce::Component::SafePointer<Host>(this)](const juce::FileChooser& c) {
                     if(safe!=nullptr && c.getResult().isDirectory()) safe->startModel(c.getResult());
