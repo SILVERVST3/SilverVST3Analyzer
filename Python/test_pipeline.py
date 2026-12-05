@@ -3,7 +3,7 @@ import unittest
 from pathlib import Path
 import json
 from unittest.mock import patch
-from pipeline import run
+from pipeline import run, resolve_dataset
 from test_export_cpp import report
 
 class TestPipeline(unittest.TestCase):
@@ -40,6 +40,27 @@ class TestPipeline(unittest.TestCase):
             (root/"manifest.json").write_text("{}")
             (root/"conditioned.json").write_text("{}")
             with self.assertRaises(ValueError): run(root,root/"job","Silver Model","Sm01")
+    def test_resolve_nested_and_ambiguous(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            dataset=root/"Silver-capture"/"Silver-audio-dataset"
+            dataset.mkdir(parents=True)
+            (dataset/"manifest.json").write_text("{}")
+            self.assertEqual(resolve_dataset(root),dataset.resolve())
+            second=root/"other"; second.mkdir()
+            (second/"manifest.json").write_text("{}")
+            with self.assertRaisesRegex(ValueError,"Multiple datasets"): resolve_dataset(root)
+            self.assertEqual(resolve_dataset(dataset),dataset.resolve())
+    def test_conditioned_root_not_confused_by_snapshots(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp); ds=root/"conditioned"; ds.mkdir()
+            (ds/"conditioned.json").write_text("{}")
+            for i in range(2):
+                snap=ds/str(i); snap.mkdir(); (snap/"manifest.json").write_text("{}")
+            self.assertEqual(resolve_dataset(root),ds.resolve())
+    def test_no_dataset(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(ValueError,"No dataset found"): resolve_dataset(tmp)
     def test_invalid_name(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp)
