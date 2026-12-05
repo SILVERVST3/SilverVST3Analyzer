@@ -31,11 +31,24 @@ def fir_train(clips,taps=64,ridge=1e-6,max_rows=65536):
     bias=ym-xm@weights
     return {"kind":"fir","taps":taps,"weights":weights.tolist(),"bias":bias.tolist()}
 
-def delayed_fir_train(clips,taps=256,latency=8,ridge=1e-6,max_rows=65536):
+def bass_lowpass(x,sample_rate,cutoff=120.):
+    """Causal, unity-DC one-pole analysis filter, FFT convolution in float64.
+    Only used for fitting, never inserted into the exported audio path."""
+    a=np.exp(-2*np.pi*cutoff/sample_rate)
+    x=np.asarray(x,dtype=np.float64)
+    n=len(x)
+    size=1<<(2*n-1).bit_length()
+    kernel=(1-a)*a**np.arange(n)
+    return np.fft.irfft(np.fft.rfft(x,size,axis=0)*np.fft.rfft(kernel,size)[:,None],size,axis=0)[:n]
+
+def delayed_fir_train(clips,taps=256,latency=8,ridge=1e-6,max_rows=65536,
+                      bass_weight=0.,sample_rate=48000):
     """Fit y[t] using x[t+latency-lag]. At runtime the FIR is causal;
     its output at t+latency represents y[t]. Bounded batch normal equations."""
     if not 1<=taps<=256 or type(latency) is not int or not 0<=latency<=16 or latency>=taps or ridge<=0 or not clips or max_rows<len(clips):
         raise ValueError("Invalid adaptive FIR settings")
+    if not np.isfinite(bass_weight) or not 0<=bass_weight<=256 or sample_rate not in (44100,48000,96000):
+        raise ValueError("Invalid bass weighting")
     ni=clips[0][0].shape[1]; no=clips[0][1].shape[1]
     dim=ni*taps
     gram=np.zeros((dim,dim)); cross=np.zeros((dim,no))
@@ -52,8 +65,27 @@ def delayed_fir_train(clips,taps=256,latency=8,ridge=1e-6,max_rows=65536):
             gram+=a.T@a; cross+=a.T@b
             sx+=a.sum(0); sy+=b.sum(0); count+=len(rows)
     xm=sx/count; ym=sy/count
-    w=np.linalg.solve(gram/count-np.outer(xm,xm)+ridge*np.eye(dim),
-                      cross/count-np.outer(xm,ym))
+    g=gram/count-np.outer(xm,xm)
+    c=cross/count-np.outer(xm,ym)
+    if bass_weight:
+        # The linear filter commutes with the FIR; remove its DC offset
+        # using the full-band means. Warm-up eliminates startup transients.
+        low_g=np.zeros_like(g); low_c=np.zeros_like(c); low_n=0
+        for x,y,warm in clips:
+            start=max(warm,taps+int(.1*sample_rate))
+            if start>=len(x)-latency: continue
+            idx=np.linspace(start,len(x)-1-latency,min(max_rows//len(clips),len(x)-latency-start),dtype=int)
+            fx=features(bass_lowpass(x,sample_rate),taps)
+            fy=bass_lowpass(y,sample_rate)
+            for offset in range(0,len(idx),2048):
+                rows=idx[offset:offset+2048]
+                aa=fx[rows+latency].reshape(len(rows),dim)-xm
+                bb=fy[rows]-ym
+                low_g+=aa.T@aa; low_c+=aa.T@bb; low_n+=len(rows)
+        if low_n:
+            g+=bass_weight*low_g/low_n
+            c+=bass_weight*low_c/low_n
+    w=np.linalg.solve(g+ridge*np.eye(dim),c)
     bias=ym-xm@w
     if not np.isfinite(w).all() or not np.isfinite(bias).all(): raise ValueError("Invalid FIR fit")
     return {"kind":"delayed_fir","taps":taps,"latency_samples":latency,"weights":w.tolist(),"bias":bias.tolist()}
@@ -152,7 +184,29 @@ def evaluate(model,clips):
     if not count: raise ValueError("No evaluation frames")
     return {"rmse":float(np.sqrt(total_error/count)),"esr":total_error/total_ref if total_ref>1e-20 else None,"clips":details}
 
-def train_dataset(folder,taps=64,hidden=32,steps=800,include_temporal=True,adaptive=True):
+def bass_validation(model,clips,sample_rate):
+    """Windowed residual/reference energy in 20-160 Hz, across held clips.
+    Returns None for insufficient low-band excitation."""
+    error=reference=total=0.
+    for _,x,y,warm in clips:
+        a=y[warm:].astype(np.float64)
+        b=predict_aligned(model,x)[warm:]
+        w=np.hanning(len(a))[:,None]
+        f=np.fft.rfftfreq(len(a),1/sample_rate)
+        mask=(f>=20)&(f<160)
+        ref=np.abs(np.fft.rfft(a*w,axis=0))**2
+        err=np.abs(np.fft.rfft((b-a)*w,axis=0))**2
+        reference+=float(ref[mask].sum())/len(a)
+        error+=float(err[mask].sum())/len(a)
+        total+=float(ref.sum())/len(a)
+    return error/reference if reference>max(total*1e-6,1e-20) else None
+
+def accept_bass_candidate(baseline,candidate):
+    old,new=baseline.get("bass_esr"),candidate.get("bass_esr")
+    return (old is not None and new is not None and old>0 and new<=.9*old
+            and candidate["rmse"]<=baseline["rmse"])
+
+def train_dataset(folder,taps=64,hidden=32,steps=800,include_temporal=True,adaptive=True,bass_refine=True):
     folder=Path(folder)
     validation=validate(folder)
     manifest=json.loads((folder/"manifest.json").read_text(encoding="utf-8"))
@@ -177,14 +231,36 @@ def train_dataset(folder,taps=64,hidden=32,steps=800,include_temporal=True,adapt
             if best_adaptive is None or candidate["validation"]["rmse"]<best_adaptive["validation"]["rmse"]:
                 best_adaptive=candidate
         models.append(best_adaptive)
+    bass_trials=[]
+    if adaptive and bass_refine:
+        baseline=min(models,key=lambda m:m["validation"]["rmse"])
+        if baseline["kind"] in ("fir","delayed_fir"):
+            sr=manifest["sample_rate"]
+            base_metrics={**baseline["validation"],"bass_esr":bass_validation(baseline,held,sr)}
+            bass_trials.append({"weight":0., "taps":baseline["taps"],
+                                "latency_samples":baseline.get("latency_samples",0),**base_metrics})
+            winner=None
+            for weight in (16.,128.):
+                candidate=delayed_fir_train(train,best_adaptive["taps"],best_adaptive["latency_samples"],
+                                             bass_weight=weight,sample_rate=sr)
+                candidate["validation"]=evaluate(candidate,held)
+                metrics={**candidate["validation"],"bass_esr":bass_validation(candidate,held,sr)}
+                accepted=accept_bass_candidate(base_metrics,metrics)
+                bass_trials.append({"weight":weight,"taps":candidate["taps"],
+                                    "latency_samples":candidate["latency_samples"],"eligible":accepted,**metrics})
+                if accepted and (winner is None or metrics["rmse"]<winner["validation"]["rmse"]):
+                    candidate["bass_weight"]=weight
+                    winner=candidate
+            if winner is not None:
+                models=[m for m in models if m["kind"]!="delayed_fir"]+[winner]
     # Validation ranks the candidates; it is not an independent final test.
     best=min(models,key=lambda m:m["validation"]["rmse"])["kind"]
     return {"schema_version":1,"plugin_identifier":manifest["plugin_identifier"],
             "plugin_version":manifest.get("plugin_version"),"sample_rate":manifest["sample_rate"],
             "input_channels":manifest["input_channels"],"output_channels":manifest["output_channels"],
             "alignment":manifest["alignment"],"parameter_mode":"fixed_snapshot","parameters":manifest["parameters"],
-            "training_config":{"fir_taps":taps,"mlp_hidden":hidden,"mlp_steps":steps,"temporal_enabled":include_temporal,"seed":42,"adaptive_fir":adaptive},
-            "adaptive_fir_trials":trials,
+            "training_config":{"fir_taps":taps,"mlp_hidden":hidden,"mlp_steps":steps,"temporal_enabled":include_temporal,"seed":42,"adaptive_fir":adaptive,"bass_refine":bass_refine},
+            "adaptive_fir_trials":trials,"bass_refinement_trials":bass_trials,
             "dataset":validation,"models":models,"best_on_validation":best,
             "warning":"Prototype fixed-setting models; no independent test set, dynamic controls or verified physical alignment. Temporal MLP uses fixed causal lag and RMS features; it is not a general recurrent network."}
 
@@ -197,8 +273,9 @@ def main():
     p.add_argument("--steps",type=int,default=800)
     p.add_argument("--no-temporal",action="store_true")
     p.add_argument("--no-adaptive",action="store_true")
+    p.add_argument("--no-bass-refine",action="store_true")
     a=p.parse_args()
-    report=train_dataset(a.folder,a.taps,a.hidden,a.steps,not a.no_temporal,not a.no_adaptive)
+    report=train_dataset(a.folder,a.taps,a.hidden,a.steps,not a.no_temporal,not a.no_adaptive,not a.no_bass_refine)
     a.output.write_text(json.dumps(report,indent=2,allow_nan=False),encoding="utf-8")
 
 if __name__=="__main__": main()
